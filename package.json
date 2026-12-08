@@ -1,0 +1,15 @@
+{
+  "name": "nim-proxy",
+  "version": "1.3.0",
+  "private": true,
+  "description": "OpenAI-compatible proxy for NVIDIA NIM: key rotation, presets, reasoning control. No dependencies.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/run-tests.js && node test/features.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
