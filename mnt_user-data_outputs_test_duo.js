@@ -89,7 +89,7 @@ const lastUser = (b) => { const m = b.messages[b.messages.length - 1]; return ty
   fs.writeFileSync(mf, JSON.stringify({ recommended: [{ id: 'planner-m', effort_style: 'deepseek' }], aliases: { 'my-duo': 'writer-m:high+planner-m:off', short: 'writer-m' } }));
 
   const P1 = 18081;
-  const proxy = await startProxy(P1, fp, {}, mf);
+  const proxy = await startProxy(P1, fp, { PLANNER_EFFORT: 'low' }, mf);
   try {
     console.log('single model (unchanged behaviour)');
     seen.length = 0;
@@ -184,6 +184,15 @@ const lastUser = (b) => { const m = b.messages[b.messages.length - 1]; return ty
     ok(seen.length === 1, '+none means no planner');
   } finally { proxy.kill(); }
 
+  console.log('defaults: planner thinking is off');
+  const P5 = 18085;
+  const dflt = await startProxy(P5, fp, {}, mf);
+  try {
+    seen.length = 0;
+    await chat(P5, 'writer-m+planner-m', { reasoning_effort: 'high' });
+    ok(seen.length === 2 && seen[0].body.chat_template_kwargs.thinking === false && seen[1].body.chat_template_kwargs.thinking === true, 'planner defaults to no thinking even when the writer thinks hard');
+  } finally { dflt.kill(); }
+
   console.log('AUTO_DUO on');
   const P2 = 18082;
   const auto = await startProxy(P2, fp, { AUTO_DUO: 'true' }, mf);
@@ -206,6 +215,8 @@ const lastUser = (b) => { const m = b.messages[b.messages.length - 1]; return ty
     seen.length = 0;
     await chat(P3, 'writer-m');
     ok(seen.length === 2 && seen[0].model === 'planner-m' && seen[1].model === 'writer-m', 'server-wide planner is used');
+    await new Promise((r) => setTimeout(r, 300)); // the DONE line is logged just after the reply is sent
+    ok(/\(planner [\d.]+s \+ writer [\d.]+s\)/.test(auto2.logs()), 'DONE line shows the planner / writer time split');
     ok(auto2.logs().includes('[BRIEF 1]') && auto2.logs().includes('the letter is unopened'), 'LOG_BRIEF prints the brief');
   } finally { auto2.kill(); }
 
@@ -219,6 +230,15 @@ const lastUser = (b) => { const m = b.messages[b.messages.length - 1]; return ty
     const w = seen.filter((x) => !x.isPlanner);
     ok(r.status === 200 && w.length === 1 && r.headers.get('x-proxy-planner') === 'skipped', 'a slow planner is dropped and the writer answers');
     ok(Date.now() - t0 < 2500, 'and the chat is not held up for long', `${Date.now() - t0}ms`);
+    seen.length = 0;
+    const t1 = Date.now();
+    const r2 = await chat(P4, 'writer-m+slow-planner');
+    ok(seen.filter((x) => x.isPlanner).length === 0 && seen.length === 1, 'cooldown: the failed planner is not called again right away');
+    ok(r2.status === 200 && r2.headers.get('x-proxy-planner') === 'skipped' && Date.now() - t1 < 800, 'cooldown: the second message is not slowed down at all', `${Date.now() - t1}ms`);
+    ok(slow.logs().includes('sits out for another'), 'cooldown: the log says why');
+    seen.length = 0;
+    await chat(P4, 'writer-m+planner-m');
+    ok(seen.length === 2 && seen[0].model === 'planner-m', 'cooldown only affects the planner that failed');
   } finally { slow.kill(); }
 
   console.log(`\n${passed} passed, ${failed} failed`);

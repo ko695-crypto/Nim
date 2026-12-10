@@ -166,8 +166,9 @@ const CONFIG = {
   // duo mode (planner + writer)
   autoDuo: boolEnv('AUTO_DUO'), // single-model requests get a planner too (PLANNER_MODEL, or the writer itself)
   plannerModel: (env.PLANNER_MODEL || '').trim(),
-  plannerEffort: parseLevel(env.PLANNER_EFFORT || 'low'),
-  plannerTimeoutMs: intEnv('PLANNER_TIMEOUT_MS', 45000, 1000),
+  plannerEffort: parseLevel(env.PLANNER_EFFORT || 'off'),
+  plannerTimeoutMs: intEnv('PLANNER_TIMEOUT_MS', 20000, 1000),
+  plannerCooldownMs: intEnv('PLANNER_COOLDOWN_MS', 180000, 0), // after a planner fails, skip that planner this long (0 = never skip)
   plannerChars: intEnv('PLANNER_CONTEXT_CHARS', 20000, 1000), // how much chat history the planner reads
   logBrief: boolEnv('LOG_BRIEF'), // print each planner brief in the log (off by default: prompts are never logged)
   modelsFile: env.MODELS_FILE || path.join(__dirname, 'models.json'),
@@ -233,6 +234,7 @@ function resolveModel(name) {
   return key ? String(ALIASES[key]) : n;
 }
 
+const plannerCooldown = new Map(); // planner model -> time (ms) until which it is skipped after a failure
 const FALLBACKS = (env.FALLBACK_MODELS || '')
   .split(',')
   .map((s) => s.trim())
@@ -842,11 +844,15 @@ async function handleChat(req, res) {
   // ---- duo mode: the planner reads the chat and writes a short private brief; the writer gets it below.
   // Any trouble (error, timeout, empty, refusal) just skips the planner: the writer answers alone, like normal.
   let brief = '';
+  let plannerMs = 0;
   let plannerHeader = null;
   if (plan) {
     const t1 = Date.now();
     let skip = '';
-    try {
+    const coolUntil = plannerCooldown.get(plan.name) || 0;
+    const wasCooling = Date.now() < coolUntil;
+    if (wasCooling) skip = `it failed recently, so it sits out for another ${secs(coolUntil - Date.now())} (PLANNER_COOLDOWN_MS)`;
+    else try {
       const pBody = {
         model: plan.name,
         messages: D.buildPlannerMessages(origMessages, { prompt: preset.planner, historyChars: CONFIG.plannerChars }),
@@ -871,6 +877,7 @@ async function handleChat(req, res) {
     } catch (e) {
       skip = ctx.clientGone ? 'client disconnected' : `could not read its reply (${e.message})`;
     }
+    plannerMs = Date.now() - t1;
     if (ctx.clientGone) {
       console.log(`[GONE ${id}] client disconnected while the planner ${plan.name} was working.`);
       return;
@@ -878,10 +885,12 @@ async function handleChat(req, res) {
     if (brief) {
       rules = ''; // the brief carries the rules now, so don't pin them twice
       plannerHeader = plan.name;
-      console.log(`[PLANNER ${id}] ${plan.name} wrote a brief in ${secs(Date.now() - t1)} (${brief.length} chars).`);
+      console.log(`[PLANNER ${id}] ${plan.name} wrote a brief in ${secs(plannerMs)} (${brief.length} chars).`);
+      if (plannerMs > 15000) console.log(`[HINT ${id}] That planner is slow (${secs(plannerMs)}). A smaller planner model, or ":off" after its name, is usually much faster.`);
       if (CONFIG.logBrief) console.log(`[BRIEF ${id}]\n${brief}`);
     } else {
       plannerHeader = 'skipped';
+      if (!wasCooling && CONFIG.plannerCooldownMs > 0) plannerCooldown.set(plan.name, Date.now() + CONFIG.plannerCooldownMs);
       console.error(`[PLANNER ${id}] skipped: ${plan.name}: ${skip}. ${primary} will answer on its own.`);
     }
   }
@@ -1001,7 +1010,7 @@ async function handleChat(req, res) {
     return;
   }
   console.log(
-    `[DONE ${id}] model=${model} ${secs(Date.now() - t0)} reply=${stats.content} chars reasoning=${stats.reasoning} chars finish=${stats.finish || '?'}${stats.completionTokens ? ' tokens=' + stats.completionTokens : ''}`
+    `[DONE ${id}] model=${model} ${secs(Date.now() - t0)}${plannerMs > 0 ? ` (planner ${secs(plannerMs)} + writer ${secs(Date.now() - t0 - plannerMs)})` : ''} reply=${stats.content} chars reasoning=${stats.reasoning} chars finish=${stats.finish || '?'}${stats.completionTokens ? ' tokens=' + stats.completionTokens : ''}`
   );
   if (stats.content === 0 && CONFIG.reasoning !== 'passthrough') {
     console.error(

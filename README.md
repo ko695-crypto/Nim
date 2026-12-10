@@ -254,7 +254,7 @@ z-ai/glm-5.3-flash:high+nvidia/nemotron-3.5-lightning-30b-a3b:low@longform
 ```
 
 - `:high` / `:low` set each model's own reasoning effort. Without one, the writer follows your normal settings, including the client's thinking slider (it sets the **writer**).
-- The planner uses `PLANNER_EFFORT` (default `low`) but **never thinks harder than the writer**. Slider on `high`: writer thinks hard, planner stays `low`. Slider on `low`, `minimal` or `off`: the planner drops to match, so turning thinking down saves tokens on both calls. An effort typed after the planner's name (`+nemotron:medium`) always wins.
+- The planner uses `PLANNER_EFFORT` (default `off`: a short structured brief doesn't need deep thinking, and thinking makes it much slower) and **never thinks harder than the writer**. Slider on `high`: the writer thinks hard, the planner stays at its own level. Slider on `off`: both stop thinking. An effort typed after the planner's name (`+nemotron:medium`) always wins.
 - `@longform` (or any preset) still styles the **writer**, same as before.
 
 **Nicknames.** A nickname in `models.json` (`aliases`) may stand for a whole pair, so phones don't have to type the long line:
@@ -279,11 +279,17 @@ Then just type `glm-duo`. Anything you type yourself beats the nickname (`glm-du
 |---|---|---|
 | `AUTO_DUO` | off | `true` = single-model requests also get a planner: `PLANNER_MODEL` if set, otherwise the writer itself. Add `+none` to skip it per request. |
 | `PLANNER_MODEL` | none | Only used with `AUTO_DUO`. A real model name or a nickname. |
-| `PLANNER_EFFORT` | `low` | The planner's top reasoning level when none is typed after its name. It is lowered to match the writer when the writer's level is lower. |
-| `PLANNER_TIMEOUT_MS` | `45000` | A planner slower than this is dropped and the writer answers alone. |
+| `PLANNER_EFFORT` | `off` | The planner's top reasoning level when none is typed after its name. It is lowered to match the writer when the writer's level is lower. |
+| `PLANNER_TIMEOUT_MS` | `20000` | A planner slower than this is dropped and the writer answers alone. |
+| `PLANNER_COOLDOWN_MS` | `180000` | After a planner fails (timeout, error, empty, refusal) it is skipped for this long, so one slow planner doesn't add a wait to every message. `0` turns this off. |
 | `PLANNER_CONTEXT_CHARS` | `20000` | How much recent chat the planner reads. |
 | `LOG_BRIEF` | off | Prints each brief in the log so you can judge it while testing. Off by default, since prompts are otherwise never logged. |
 
 **Changing what the planner writes.** Add a `"planner"` string to any preset in `presets.json` to replace the default planner instructions for that preset.
 
 **Testing it.** `npm run test:duo` runs the proxy against a fake NIM server (no key needed). To judge quality for real, turn on `LOG_BRIEF=true`, swipe the same scene with and without `+planner`, and compare. The `x-proxy-planner` header and the `[PLANNER]` log lines tell you which was which.
+
+**If it feels slow.** The `[DONE]` log line shows the split, e.g. `254.0s (planner 20.8s + writer 233.2s)`. The free NVIDIA endpoint is shared and queued, with no guaranteed response time, and it gets worse at busy hours. What you can control:
+- **Pick a small, fast planner.** Models with few *active* parameters (the `a3b` / `e4b` ones) answer far quicker than the 120B-550B ones, and the planner only writes ~200 words.
+- **Thinking costs the most.** A thinking writer can spend 80%+ of its tokens on reasoning. `:off` (or the slider on off/low) on the writer cuts that.
+- **Give slow models a way out.** Set `FALLBACK_MODELS` to one or two fast models, and lower `UPSTREAM_TIMEOUT_MS` (try `120000`) so a stuck request fails over instead of waiting 5 minutes. For non-streaming requests this timer covers the whole reply, so don't set it too low.
