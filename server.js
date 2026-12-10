@@ -101,6 +101,16 @@ const STYLES = {
   budget: { canOff: true, where: 'top', key: 'reasoning_budget', budget: true },
 };
 
+// The gentler of two effort levels. 'default' means "no opinion", so the other one wins.
+const RANK = ['off', ...LEVELS];
+function gentler(a, b) {
+  const ia = RANK.indexOf(a);
+  const ib = RANK.indexOf(b);
+  if (ib < 0) return a;
+  if (ia < 0) return b;
+  return ia <= ib ? a : b;
+}
+
 // level -> what to send for this style. Levels a style lacks round DOWN to the nearest one it has.
 function resolveEffort(styleName, level) {
   const st = STYLES[styleName] || STYLES.none;
@@ -153,6 +163,13 @@ const CONFIG = {
   rateLimitMaxWaitMs: intEnv('RATE_LIMIT_MAX_WAIT_MS', 10000, 0), // longest single wait before a retry
   skipValidation: boolEnv('SKIP_VALIDATION'),
   logAllModels: boolEnv('LOG_ALL_MODELS'),
+  // duo mode (planner + writer)
+  autoDuo: boolEnv('AUTO_DUO'), // single-model requests get a planner too (PLANNER_MODEL, or the writer itself)
+  plannerModel: (env.PLANNER_MODEL || '').trim(),
+  plannerEffort: parseLevel(env.PLANNER_EFFORT || 'low'),
+  plannerTimeoutMs: intEnv('PLANNER_TIMEOUT_MS', 45000, 1000),
+  plannerChars: intEnv('PLANNER_CONTEXT_CHARS', 20000, 1000), // how much chat history the planner reads
+  logBrief: boolEnv('LOG_BRIEF'), // print each planner brief in the log (off by default: prompts are never logged)
   modelsFile: env.MODELS_FILE || path.join(__dirname, 'models.json'),
 };
 
@@ -172,6 +189,9 @@ if (!['on', 'off', 'default'].includes(CONFIG.thinking)) {
 }
 if (CONFIG.effort === null) {
   configProblems.push(`REASONING_EFFORT must be default, off, minimal, low, medium, high, extra or max (got "${env.REASONING_EFFORT}").`);
+}
+if (CONFIG.plannerEffort === null) {
+  configProblems.push(`PLANNER_EFFORT must be default, off, minimal, low, medium, high, extra or max (got "${env.PLANNER_EFFORT}").`);
 }
 if (configProblems.length) {
   console.error(`[PROXY] nim-proxy v${VERSION} cannot start:`);
@@ -225,6 +245,7 @@ const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest();
 const CLIENT_KEY_HASH = sha256(CONFIG.clientKey);
 
 const F = require('./filter');
+const D = require('./duo');
 const PRESETS = F.loadPresets(CONFIG.presetsFile);
 let keyIdx = 0;
 const nextKey = () => CONFIG.keys[keyIdx++ % CONFIG.keys.length]; // round-robin
@@ -242,7 +263,7 @@ function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', 'authorization, content-type, x-api-key');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Expose-Headers', 'x-proxy-model, x-proxy-fallback, x-proxy-effort');
+  res.setHeader('Access-Control-Expose-Headers', 'x-proxy-model, x-proxy-fallback, x-proxy-effort, x-proxy-planner');
 }
 
 function sendJson(res, status, obj, extraHeaders) {
@@ -622,12 +643,11 @@ async function handleChat(req, res) {
     presetName = pm[1].toLowerCase();
     requested = requested.replace(pm[0], '').trim();
   }
-  let level = null;
-  const suffix = /^(.+):([A-Za-z-]+)$/.exec(requested);
-  if (suffix && parseLevel(suffix[2]) !== null) {
-    level = parseLevel(suffix[2]);
-    requested = suffix[1].trim();
-  }
+  // Model field: "writer[:level][+planner[:level]][@preset]". The "+planner" part switches duo mode on (see duo.js).
+  const spec = D.parseSpec(requested, { parseLevel, aliases: ALIASES, resolveModel });
+  if (spec.error) return sendError(res, 400, `[nim-proxy] ${spec.error}`);
+  let level = spec.writer.level;
+  requested = spec.writer.typed;
   body = Object.assign({}, body);
   const clientEffort = body.reasoning_effort !== undefined ? body.reasoning_effort : body.reasoning && typeof body.reasoning === 'object' ? body.reasoning.effort : undefined;
   const clientLevel = parseLevel(clientEffort);
@@ -643,7 +663,16 @@ async function handleChat(req, res) {
     if (level === null && clientLevel !== 'default') level = clientLevel;
   }
   if (level === null) level = CONFIG.effort;
-  const primary = resolveModel(requested);
+  const primary = spec.writer.name;
+  let plan = spec.planner; // { name, level, self } or null
+  if (!plan && !spec.hadPlus && CONFIG.autoDuo) {
+    const pn = CONFIG.plannerModel ? resolveModel(CONFIG.plannerModel) : primary;
+    plan = { name: pn, level: null, self: pn === primary };
+  }
+  if (plan && (body.tools || body.functions)) {
+    console.log(`[PLANNER ${id}] skipped: tool/function-calling requests go straight to the writer.`);
+    plan = null;
+  }
   if (!primary) {
     const example = RECOMMENDED[0] ? RECOMMENDED[0].id : 'deepseek-ai/deepseek-v4.1-flash';
     return sendError(res, 400, `No model name was sent. Put a real NVIDIA NIM model name in your client's model field, for example "${example}".${goodNamesHint()}`);
@@ -653,7 +682,7 @@ async function handleChat(req, res) {
   const preset = PRESETS[presetName] || PRESETS.plain;
   if (!PRESETS[presetName]) console.error(`[WARN ${id}] unknown preset "${presetName}"; using plain.`);
   const origMessages = body.messages;
-  const rules = CONFIG.pinRules && presetName !== 'plain' ? F.extractRules(origMessages) : '';
+  let rules = CONFIG.pinRules && presetName !== 'plain' ? F.extractRules(origMessages) : ''; // dropped when a planner brief replaces it
   const ctx = { abortCtl: null, clientGone: false, stalled: false };
   res.on('close', () => {
     if (!res.writableEnded) {
@@ -663,20 +692,24 @@ async function handleChat(req, res) {
   });
 
   console.log(
-    `[REQ ${id}] model=${primary}${requested !== primary ? ` (alias "${requested}")` : ''} stream=${wantStream} ${level !== 'default' ? `effort=${level}` : `thinking=${CONFIG.thinking}`} reasoning=${CONFIG.reasoning} messages=${body.messages.length}`
+    `[REQ ${id}] model=${primary}${requested !== primary ? ` (alias "${requested}")` : ''} stream=${wantStream} ${level !== 'default' ? `effort=${level}` : `thinking=${CONFIG.thinking}`} reasoning=${CONFIG.reasoning} messages=${body.messages.length}${plan ? ` planner=${plan.name}${plan.self ? ' (self)' : ''}` : ''}`
   );
+  if (plan && live && !live.ids.has(plan.name)) {
+    console.error(`[WARN ${id}] planner "${plan.name}" is not on NVIDIA's model list as of the last check; it will probably be skipped.`);
+  }
   if (live && !live.ids.has(primary)) {
     console.error(`[WARN ${id}] "${primary}" is not on NVIDIA's model list as of the last check; it will probably fail.`);
   }
 
-  async function sendUpstream(model, payload, key) {
+  async function sendUpstream(model, payload, key, timeoutMs) {
     const ctl = new AbortController();
     ctx.abortCtl = ctl;
     let timedOut = false;
+    const limit = timeoutMs || CONFIG.timeoutMs;
     const timer = setTimeout(() => {
       timedOut = true;
       ctl.abort();
-    }, CONFIG.timeoutMs);
+    }, limit);
     try {
       const r = await fetch(`${CONFIG.baseUrl}/chat/completions`, {
         method: 'POST',
@@ -703,7 +736,7 @@ async function handleChat(req, res) {
       clearTimeout(timer);
       if (ctx.clientGone) return { ok: false, status: 0, message: 'client disconnected', model, retryable: false };
       const why = timedOut
-        ? `NVIDIA did not answer within ${Math.round(CONFIG.timeoutMs / 1000)}s`
+        ? `NVIDIA did not answer within ${Math.round(limit / 1000)}s`
         : `could not reach NVIDIA (${(e.cause && e.cause.code) || e.message})`;
       return { ok: false, status: 0, message: why, model, retryable: true };
     }
@@ -716,11 +749,14 @@ async function handleChat(req, res) {
   }
 
   // One upstream call. On 401/403/429 it rotates to the next key first, then waits and retries a few times on 429.
-  async function send(model, payload) {
+  // so (optional): { timeoutMs, rateRetries } override the defaults for this call (the planner uses them).
+  async function send(model, payload, so) {
+    so = so || {};
+    const maxRetries = so.rateRetries !== undefined ? so.rateRetries : CONFIG.rateLimitRetries;
     let key = nextKey();
     let switched = 0;
     for (let n = 0; ; ) {
-      const r = await sendUpstream(model, payload, key);
+      const r = await sendUpstream(model, payload, key, so.timeoutMs);
       if (r.ok || ctx.clientGone) return r;
       if ([401, 403, 429].includes(r.status) && switched < CONFIG.keys.length - 1) {
         switched++;
@@ -728,39 +764,42 @@ async function handleChat(req, res) {
         console.error(`[KEY ${id}] ${model} answered ${r.status}; switching to the next key (${switched}/${CONFIG.keys.length - 1}).`);
         continue;
       }
-      if (r.status !== 429 || n >= CONFIG.rateLimitRetries) return r;
+      if (r.status !== 429 || n >= maxRetries) return r;
       const wait = r.retryAfterMs !== null ? r.retryAfterMs : 2000 * (n + 1);
       if (wait > CONFIG.rateLimitMaxWaitMs) return r; // asked to wait too long: fail fast (or let a fallback take over)
       n++;
       switched = 0;
-      console.error(`[RETRY ${id}] ${model} is rate limited (429). Waiting ${secs(wait)} then trying again (${n}/${CONFIG.rateLimitRetries}).`);
+      console.error(`[RETRY ${id}] ${model} is rate limited (429). Waiting ${secs(wait)} then trying again (${n}/${maxRetries}).`);
       await pause(wait);
     }
   }
 
-  async function attempt(model) {
-    const result = await attemptInner(model);
-    const info = infoFor(model, level);
+  // b / lv / so default to the writer's request; the planner passes its own.
+  async function attempt(model, b, lv, so) {
+    b = b || body;
+    lv = lv === undefined ? level : lv;
+    const result = await attemptInner(model, b, lv, so);
+    const info = infoFor(model, lv);
     result.effort = info ? info.level + (result.sentSafe && info.native ? ` (sent as ${info.native.safe})` : '') : null;
     return result;
   }
 
-  async function attemptInner(model) {
+  async function attemptInner(model, b, lv, so) {
     const flags = !noThinkingFlags.has(model);
-    const info = infoFor(model, level);
+    const info = infoFor(model, lv);
     if (info && info.note) console.log(`[NOTE ${id}] ${model}: ${info.note}.`);
     if (info && !STYLE_OF[model] && info.level !== 'off' && !warnedNoStyle.has(model)) {
       warnedNoStyle.add(model);
-      console.log(`[NOTE ${id}] ${model} has no effort_style in models.json, so "${level}" only turns thinking on and sets a max_tokens floor.`);
+      console.log(`[NOTE ${id}] ${model} has no effort_style in models.json, so "${lv}" only turns thinking on and sets a max_tokens floor.`);
     }
     const effKey = info && info.native ? `${model}|${info.native.key}=${info.native.value}` : null;
     const mem = effKey ? noEffort.get(effKey) : undefined;
     const effort = mem === 'none' ? false : mem === 'safe' ? 'safe' : true;
     const hasSafe = !!(info && info.native && info.native.safe !== undefined);
-    const { payload, tweaks } = buildPayload(body, model, { flags, effort, bump: flags }, level);
+    const { payload, tweaks } = buildPayload(b, model, { flags, effort, bump: flags }, lv);
     const sentSafe = effort === 'safe';
     if (tweaks.length) console.log(`[REQ ${id}] sending ${model} with: ${tweaks.join(', ')}`);
-    const first = await send(model, payload);
+    const first = await send(model, payload, so);
     if (first.ok) first.sentSafe = sentSafe;
     if (first.ok || first.status !== 400 || !tweaks.length) return first;
 
@@ -773,11 +812,11 @@ async function handleChat(req, res) {
     let seen = tweaks.join('|');
     let last = first;
     for (const step of steps) {
-      const next = buildPayload(body, model, step, level);
+      const next = buildPayload(b, model, step, lv);
       const sig = next.tweaks.join('|');
       if (sig === seen) continue; // this step would send the same thing again
       seen = sig;
-      last = await send(model, next.payload);
+      last = await send(model, next.payload, so);
       if (last.ok) {
         last.sentSafe = step.effort === 'safe';
         if (flags && !step.flags) {
@@ -800,6 +839,53 @@ async function handleChat(req, res) {
     return last;
   }
 
+  // ---- duo mode: the planner reads the chat and writes a short private brief; the writer gets it below.
+  // Any trouble (error, timeout, empty, refusal) just skips the planner: the writer answers alone, like normal.
+  let brief = '';
+  let plannerHeader = null;
+  if (plan) {
+    const t1 = Date.now();
+    let skip = '';
+    try {
+      const pBody = {
+        model: plan.name,
+        messages: D.buildPlannerMessages(origMessages, { prompt: preset.planner, historyChars: CONFIG.plannerChars }),
+        stream: false,
+        max_tokens: 1024,
+        temperature: 0.4,
+      };
+      // Typed after the planner's name wins. Otherwise PLANNER_EFFORT, but never harder than the writer's own level
+      // (so a thinking slider turned down or off in the client also calms the planner).
+      const pLevel = plan.level !== null ? plan.level : gentler(CONFIG.plannerEffort, level);
+      const pr = await attempt(plan.name, pBody, pLevel, { timeoutMs: CONFIG.plannerTimeoutMs, rateRetries: 0 });
+      if (!pr.ok) {
+        skip = `${pr.status || 'no response'}: ${pr.message}`;
+      } else {
+        const obj = JSON.parse(await pr.upstream.text());
+        const m = obj.choices && obj.choices[0] && obj.choices[0].message;
+        const text = stripThinkFull(m && typeof m.content === 'string' ? m.content : '').trim();
+        if (!text) skip = `it returned no text${obj.choices && obj.choices[0] && obj.choices[0].finish_reason === 'length' ? ' (ran out of tokens while thinking; try a lower PLANNER_EFFORT or ":low"/":off" on the planner)' : ''}`;
+        else if (F.isRefusal(text)) skip = 'it refused';
+        else brief = D.cleanBrief(text, 2500);
+      }
+    } catch (e) {
+      skip = ctx.clientGone ? 'client disconnected' : `could not read its reply (${e.message})`;
+    }
+    if (ctx.clientGone) {
+      console.log(`[GONE ${id}] client disconnected while the planner ${plan.name} was working.`);
+      return;
+    }
+    if (brief) {
+      rules = ''; // the brief carries the rules now, so don't pin them twice
+      plannerHeader = plan.name;
+      console.log(`[PLANNER ${id}] ${plan.name} wrote a brief in ${secs(Date.now() - t1)} (${brief.length} chars).`);
+      if (CONFIG.logBrief) console.log(`[BRIEF ${id}]\n${brief}`);
+    } else {
+      plannerHeader = 'skipped';
+      console.error(`[PLANNER ${id}] skipped: ${plan.name}: ${skip}. ${primary} will answer on its own.`);
+    }
+  }
+
   const candidates = [primary, ...FALLBACKS.filter((m) => m !== primary)];
   const inspect = !wantStream; // streamed replies go straight through; only full replies are cleaned/checked
   const retryOn = inspect && CONFIG.refusalRetry && presetName !== 'plain';
@@ -808,7 +894,8 @@ async function handleChat(req, res) {
   for (let i = 0; i < candidates.length; i++) {
     if (i > 0) console.error(`[FALLBACK ${id}] ${candidates[i - 1]} failed (${result.status || 'no response'}: ${result.message}). Trying ${candidates[i]}.`);
     for (let pass = 0; pass < (retryOn ? 2 : 1); pass++) {
-      body.messages = F.buildMessages(origMessages, preset, rules, pass > 0);
+      const built = F.buildMessages(origMessages, preset, rules, pass > 0);
+      body.messages = brief ? D.injectBrief(built, brief) : built;
       result = await attempt(candidates[i]);
       if (!result.ok || ctx.clientGone || !inspect) break;
       const text = await result.upstream.text();
@@ -871,6 +958,7 @@ async function handleChat(req, res) {
   const headers = { 'x-proxy-model': model };
   if (model !== primary) headers['x-proxy-fallback'] = 'true';
   if (result.effort) headers['x-proxy-effort'] = result.effort;
+  if (plannerHeader) headers['x-proxy-planner'] = plannerHeader;
   const ct = upstream ? String(upstream.headers.get('content-type') || '') : '';
   const stats = { content: 0, reasoning: 0, finish: null, completionTokens: null };
 
@@ -1090,6 +1178,7 @@ async function route(req, res) {
       thinking: CONFIG.thinking,
       effort: CONFIG.effort,
       fallback_models: FALLBACKS.length,
+      auto_duo: CONFIG.autoDuo,
       rate_limit_retries: CONFIG.rateLimitRetries,
     });
   }
@@ -1128,6 +1217,7 @@ server.listen(CONFIG.port, '0.0.0.0', () => {
   console.log(`[PROXY] Reasoning output: ${CONFIG.reasoning} | thinking requests: ${CONFIG.thinking}${CONFIG.thinking === 'on' && CONFIG.minMaxTokens > 0 ? ` (max_tokens raised to at least ${CONFIG.minMaxTokens})` : ''}`);
   console.log(`[PROXY] Reasoning effort: ${CONFIG.effort === 'default' ? 'not set (add ":low", ":high", ":max"... to the model name, or set REASONING_EFFORT)' : `${CONFIG.effort} unless the model name or client says otherwise`}`);
   console.log(`[PROXY] Fallback models: ${FALLBACKS.length ? FALLBACKS.join(', ') : 'none (a failing model returns an error)'}`);
+  console.log(`[PROXY] Duo mode: type writer+planner in the model field to use it${CONFIG.autoDuo ? `. AUTO_DUO is ON: single-model requests also get a planner (${CONFIG.plannerModel || 'the writer itself'}); add +none to skip` : ' (single-model requests are unchanged)'}. Planner effort: ${CONFIG.plannerEffort}`);
   console.log(`[PROXY] Rate limit (429): ${CONFIG.rateLimitRetries > 0 ? `retries the same model up to ${CONFIG.rateLimitRetries}x, waiting at most ${secs(CONFIG.rateLimitMaxWaitMs)} each time` : 'no retries'}`);
   console.log('[PROXY] Auth: required on everything except /health');
   startupCheck().catch((e) => console.error('[MODELS] check failed:', e.message));

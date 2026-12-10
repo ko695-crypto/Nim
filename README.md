@@ -9,6 +9,7 @@ A small proxy that lets OpenAI-style clients (Janitor AI, SillyTavern, Lorebary)
 - **No silent model swapping.** If a model fails you get an error saying which one. Fallbacks are off unless you turn them on.
 - **Reasoning effort is a dial.** Add `:minimal`, `:low`, `:medium`, `:high`, `:extra`, `:max` (or `:off`) to the model name to control how hard it thinks, so it doesn't burn through your tokens.
 - **Rate limits are handled.** On a 429 the proxy waits a few seconds and retries the *same* model before giving up.
+- **Duo mode (v1.4).** Type `writer+planner` in the model field and a second model plans each reply before the first one writes it. See "v1.4 additions" at the bottom.
 
 ## Quick start (Railway)
 
@@ -230,3 +231,59 @@ These tests use a mock, so they can't prove how NVIDIA's real models behave. The
 **Lighter filter.** Non-streaming replies are cleaned (stray "As an AI" lines and trailing "Note:/OOC:" disclaimers are removed). If a model refuses, the proxy retries once with a firmer nudge, then falls through `FALLBACK_MODELS`. If every model refuses, the last reply is shown so you can swipe. Turn off with `REFUSAL_RETRY=false`. **Turn streaming OFF in JanitorAI for this to work**; streamed replies are passed straight through.
 
 Tests: `npm test`.
+
+---
+
+## v1.4 additions: Duo mode (planner + writer)
+
+Two models, two jobs, like a director and an actor. The **planner** reads the chat first and writes a short private brief (what just happened, who knows what, the card's hard rules, the next few beats). The **writer** then writes the reply you actually see, with that brief at the end of its context. You never see the brief.
+
+**How to use it (works in Janitor AI, the model field is all you need):**
+
+| Type this in the model field | What happens |
+|---|---|
+| `z-ai/glm-5.3-flash` | Exactly as before. One call, no planner. |
+| `z-ai/glm-5.3-flash+nvidia/nemotron-3.5-lightning-30b-a3b` | Writer = GLM, planner = Nemotron Lightning. Two calls. |
+| `z-ai/glm-5.3-flash+self` | The same model plans for itself, only when you ask for it. |
+| `z-ai/glm-5.3-flash+none` | Force a single call (useful when `AUTO_DUO` is on). |
+
+The first name is always the **writer**, the second the **planner**. It combines with everything else in the field:
+
+```
+z-ai/glm-5.3-flash:high+nvidia/nemotron-3.5-lightning-30b-a3b:low@longform
+```
+
+- `:high` / `:low` set each model's own reasoning effort. Without one, the writer follows your normal settings, including the client's thinking slider (it sets the **writer**).
+- The planner uses `PLANNER_EFFORT` (default `low`) but **never thinks harder than the writer**. Slider on `high`: writer thinks hard, planner stays `low`. Slider on `low`, `minimal` or `off`: the planner drops to match, so turning thinking down saves tokens on both calls. An effort typed after the planner's name (`+nemotron:medium`) always wins.
+- `@longform` (or any preset) still styles the **writer**, same as before.
+
+**Nicknames.** A nickname in `models.json` (`aliases`) may stand for a whole pair, so phones don't have to type the long line:
+
+```json
+"aliases": { "glm-duo": "z-ai/glm-5.3-flash:high+nvidia/nemotron-3.5-lightning-30b-a3b:low" }
+```
+
+Then just type `glm-duo`. Anything you type yourself beats the nickname (`glm-duo+self` uses the writer as its own planner).
+
+**If the planner has any trouble** (error, timeout, empty reply, refusal) it is skipped and the writer answers alone, exactly like a normal request. The log says `[PLANNER n] skipped: ...`. A broken director never ruins the scene.
+
+**Good to know**
+- Streaming still works: only the planner step waits, then the writer streams as usual.
+- The brief replaces rule pinning (`PIN_RULES`) for that request, since the planner already carries the rules. If the planner is skipped, rule pinning applies as normal.
+- Every duo reply costs two upstream calls, so it is slower and uses twice the rate limit. Key rotation (`NIM_API_KEYS`) helps.
+- Requests that use tool/function calling skip the planner.
+- Duo replies carry an `x-proxy-planner` header with the planner's name, or `skipped`.
+- The planner only reads the card plus the most recent chat (`PLANNER_CONTEXT_CHARS`, default 20000 characters), to stay fast and cheap.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `AUTO_DUO` | off | `true` = single-model requests also get a planner: `PLANNER_MODEL` if set, otherwise the writer itself. Add `+none` to skip it per request. |
+| `PLANNER_MODEL` | none | Only used with `AUTO_DUO`. A real model name or a nickname. |
+| `PLANNER_EFFORT` | `low` | The planner's top reasoning level when none is typed after its name. It is lowered to match the writer when the writer's level is lower. |
+| `PLANNER_TIMEOUT_MS` | `45000` | A planner slower than this is dropped and the writer answers alone. |
+| `PLANNER_CONTEXT_CHARS` | `20000` | How much recent chat the planner reads. |
+| `LOG_BRIEF` | off | Prints each brief in the log so you can judge it while testing. Off by default, since prompts are otherwise never logged. |
+
+**Changing what the planner writes.** Add a `"planner"` string to any preset in `presets.json` to replace the default planner instructions for that preset.
+
+**Testing it.** `npm run test:duo` runs the proxy against a fake NIM server (no key needed). To judge quality for real, turn on `LOG_BRIEF=true`, swipe the same scene with and without `+planner`, and compare. The `x-proxy-planner` header and the `[PLANNER]` log lines tell you which was which.
