@@ -33,10 +33,12 @@ After changing any of these, reload the Janitor page. It caches the old settings
 
 ## Model names
 
-Chat models with a free API endpoint on NVIDIA as of 2026-12-08:
+Chat models with a free API endpoint on NVIDIA (list updated 2026-12-16):
 
 | Type this in the model field | Model | Effort style |
 |---|---|---|
+| `thinkingmachines/inkling-2-small` | Inkling 2 Small (594B, 1M context) | `inkling` |
+| `qwen/qwen4-35b-a3b` | Qwen4 35B (1M context) | none |
 | `moonshotai/kimi-k3.1-pro` | Kimi K3.1 Pro (3T MoE, 1M context) | `effort` |
 | `mistralai/mistral-large-4-1t-a52b` | Mistral Large 4 (1T MoE) | none |
 | `z-ai/glm-5.3-flash` | GLM 5.3 Flash (320B MoE) | none |
@@ -49,11 +51,11 @@ Chat models with a free API endpoint on NVIDIA as of 2026-12-08:
 | `nvidia/nemotron-3.5-bolt-e4b` | Nemotron 3.5 Bolt E4B | `budget` |
 | `poolside/laguna-xs-2.1` | Laguna XS 2.1 (33B MoE) | none |
 
-"Startup log" means the name was confirmed against NVIDIA's live list. "NVIDIA model page" means the name comes from the model's page on build.nvidia.com, which shows API code using that exact name. Your own startup log will mark each one ✓ or ✗, so trust that over this table.
+Your own startup log marks each name ✓ or ✗ against NVIDIA's live list, so trust that over this table.
 
 **Known gone:** `mistralai/mistral-nemotron` failed the startup check (NVIDIA no longer lists it).
 
-**Listed but not usable yet:** `moonshotai/kimi-k3.1-pro` appears on NVIDIA's model list, but its page says API access isn't available yet (preview and playground only). Don't expect it to work until NVIDIA opens it up. A "Free Endpoint" label on NVIDIA's list doesn't guarantee API access, so check the model's page for an API code example.
+**About Kimi K3.1 Pro:** NVIDIA's page now shows API code for it, but some accounts have had "Unauthorized" or 404 errors, and one report had it taking 60 to 120 seconds to start replying. Try it, but don't rely on it.
 
 NVIDIA adds and removes models all the time, so treat the table as a snapshot and trust your own log:
 
@@ -110,33 +112,29 @@ Every response carries an `x-proxy-effort` header with the level that was actual
 
 Models don't agree on how to ask for this, so each one in `models.json` has an `effort_style`:
 
-| Level | `deepseek` | `stepfun` | `effort` | `strength` | `budget` | no style | `inkling` |
-|---|---|---|---|---|---|---|---|
-| `off` | thinking off | `none` | can't switch off, uses `low` | can't switch off, uses `low` | thinking off | thinking off | `none` (`low` if refused) |
-| `minimal` | number 10 | `minimal` | nothing lower, uses `low` | nothing lower, uses `low` | 256 thinking tokens | on | uses `low` |
-| `low` | `low` | `low` | `low` | `low` | 1024 tokens | on | `low` |
-| `medium` | number 37 | `medium` | `medium` | `medium` | 2048 tokens | on | `medium` |
-| `high` | `high` | `high` | `high` | `high` | 4096 tokens | on | `high` |
-| `extra` | `xhigh` | `xhigh` | `high` (its top) | `xhigh` | 8192 tokens | on | `xhigh` |
-| `max` | `max` | `max` | `high` (its top) | `xhigh` (its top) | 16384 tokens | on | `max` |
-| `max_tokens` raised to at least | 2048 / 4096 / 6144 / 8192 / 16384 / 32768 for minimal / low / medium / high / extra / max | | | | | | |
+| Level | `stepfun` | `effort` | `strength` | `budget` | no style | `inkling` |
+|---|---|---|---|---|---|---|
+| `off` | `none` | can't switch off, uses `low` | can't switch off, uses `low` | thinking off | thinking off | `minimal` (`low` if refused) |
+| `minimal` | `minimal` | nothing lower, uses `low` | nothing lower, uses `low` | 256 thinking tokens | on | `minimal` (`low` if refused) |
+| `low` | `low` | `low` | `low` | 1024 tokens | on | `low` |
+| `medium` | `medium` | `medium` | `medium` | 2048 tokens | on | `medium` |
+| `high` | `high` | `high` | `high` | 4096 tokens | on | `high` |
+| `extra` | `xhigh` | `high` (its top) | `xhigh` | 8192 tokens | on | `xhigh` |
+| `max` | `max` | `high` (its top) | `xhigh` (its top) | 16384 tokens | on | `max` |
+| `max_tokens` raised to at least | 2048 / 4096 / 6144 / 8192 / 16384 / 32768 for minimal / low / medium / high / extra / max | | | | | |
 
 If a model lacks a level, the proxy uses the nearest one it has (rounding down, or up when nothing lower exists) and says so with a `[NOTE]` line. The `x-proxy-effort` header shows what was really used.
-
-**About DeepSeek's `minimal` and `medium`:** DeepSeek's named steps are `low`, `high`, `xhigh` and `max`, but its template also accepts a plain number from 1 to 100, which is how the in-between steps work (10 and 37, on the scale where `low` is 25 and `high` is 50). Its docs describe this, but I couldn't test NVIDIA's hosted endpoint. If it ever refuses a number, the proxy retries with `low` instead, remembers that until restart, and the header reads `minimal (sent as low)`. If you want different numbers, they're in the `deepseek` entry of `STYLES` near the top of `server.js`.
 
 Which models use which style, and how sure I am:
 
 | Model | Style | Confidence |
 |---|---|---|
-| `thinkingmachines/inkling-2-small` | `inkling` | Fair. NVIDIA's API reference lists `reasoning_effort` low / medium / high / xhigh / max. `none` for off comes from the self-hosting guide, so the proxy falls back to `low` if it is refused. Not tested against the live endpoint. |
-| `openai/gpt-oss-20b` | `effort` | Good. NVIDIA's NIM docs list `reasoning_effort` low / medium / high for gpt-oss. |
-| `meta/muse-glimmer-30b` | `strength` | Good. NVIDIA's docs list `reasoning_strength` low / medium / high / xhigh and say its reasoning can't be turned off. |
-| the four `nvidia/nemotron-3...` models | `budget` | Fair. The `reasoning_budget` setting is documented for the Nemotron 3 family. I'm assuming the 3.5 models behave the same. |
+| `thinkingmachines/inkling-2-small` | `inkling` | Fair. NVIDIA's self-hosting guide lists `minimal` to `max`; the hosted API reference lists `low` to `max`. `off` and `:minimal` send `minimal`, and the proxy falls back to `low` if it is refused. Not tested against the live endpoint. |
+| the `nvidia/nemotron-3...` models | `budget` | Fair. The `reasoning_budget` setting is documented for the Nemotron 3 family. I'm assuming the 3.5 models behave the same. |
 | `stepfun-ai/step-5-preview` | `stepfun` | Fair. NVIDIA's published schema leaves `reasoning_effort` out, but a live test of NVIDIA's endpoint (reported 2026-10-16) showed it accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. StepFun's own docs only list low / medium / high. Note: on this model the usual thinking flags are **not** an off switch (`enable_thinking: false` only hides the reasoning, it still gets generated and costs tokens), so the proxy doesn't send them and uses `reasoning_effort: none` for `:off` instead. |
-| GLM, MiniMax, Mistral, Gemma, Qwen4 | none | I couldn't find a documented effort setting for these. `:off` / any level still toggles thinking and sets the token floor, but there is no "low" thinking for them. For these, `:off` is how you save tokens. |
+| GLM, MiniMax, Mistral, Laguna, Qwen4 | none | I couldn't find a documented effort setting for these. `:off` / any level still toggles thinking and sets the token floor, but there is no "low" thinking for them. For these, `:off` is how you save tokens. |
 
-**If a model rejects its effort setting** (a 400), the proxy retries without just that setting and keeps thinking on, then remembers that combination until restart. To give a model a style, add `"effort_style": "deepseek"` (or `effort`, `strength`, `budget`, `none`) to its entry in `models.json`. To change the token floors or budgets, edit `levels` there.
+**If a model rejects its effort setting** (a 400), the proxy retries without just that setting and keeps thinking on, then remembers that combination until restart. To give a model a style, add `"effort_style": "inkling"` (or `stepfun`, `effort`, `strength`, `budget`, `deepseek`, `none`) to its entry in `models.json`. To change the token floors or budgets, edit `levels` there.
 
 **What this can't do:** it can't force a model to stop thinking part-way. Effort and budget are requests the model follows; a model with no style can only be switched fully on or off.
 
@@ -223,7 +221,7 @@ These tests use a mock, so they can't prove how NVIDIA's real models behave. The
 **Key rotation.** Set `NIM_API_KEYS=key1,key2,key3` (comma-separated). Requests are spread round-robin; on 401/403/429 the proxy switches to the next key before waiting or failing. A single `NIM_API_KEY` still works.
 
 **Presets** (`presets.json`). Each preset has `system` (appended AFTER the character card's own prompt, so the card wins), `post` (pinned at the end of the last user message) and `retry` (a firmer nudge used after a refusal).
-- Default: `DEFAULT_PRESET=gritty`. Pick per request by typing the model as `z-ai/glm-5.3-flash@gritty`, `@longform` or `@plain` (off).
+- Default: `DEFAULT_PRESET=gritty`. Pick per request by typing the model as `minimaxai/minimax-m3.1-flash@gritty`, `@longform` or `@plain` (off).
 - Combine with thinking effort: `thinkingmachines/inkling-2-small@gritty:high`, or `:off` to switch thinking off.
 
 **Strict prompt following.** `PIN_RULES=true` (default) copies rule-like lines ("never", "always", "do not"...) from the card's system prompt and repeats them at the end of the context, where models obey them best.
@@ -242,15 +240,15 @@ Two models, two jobs, like a director and an actor. The **planner** reads the ch
 
 | Type this in the model field | What happens |
 |---|---|
-| `z-ai/glm-5.3-flash` | Exactly as before. One call, no planner. |
-| `z-ai/glm-5.3-flash+nvidia/nemotron-3.5-lightning-30b-a3b` | Writer = GLM, planner = Nemotron Lightning. Two calls. |
-| `z-ai/glm-5.3-flash+self` | The same model plans for itself, only when you ask for it. |
-| `z-ai/glm-5.3-flash+none` | Force a single call (useful when `AUTO_DUO` is on). |
+| `minimaxai/minimax-m3.1-flash` | Exactly as before. One call, no planner. |
+| `minimaxai/minimax-m3.1-flash+nvidia/nemotron-3.5-lightning-30b-a3b` | Writer = MiniMax, planner = Nemotron Lightning. Two calls. |
+| `minimaxai/minimax-m3.1-flash+self` | The same model plans for itself, only when you ask for it. |
+| `minimaxai/minimax-m3.1-flash+none` | Force a single call (useful when `AUTO_DUO` is on). |
 
 The first name is always the **writer**, the second the **planner**. It combines with everything else in the field:
 
 ```
-z-ai/glm-5.3-flash:high+nvidia/nemotron-3.5-lightning-30b-a3b:low@longform
+minimaxai/minimax-m3.1-flash:high+nvidia/nemotron-3.5-lightning-30b-a3b:low@longform
 ```
 
 - `:high` / `:low` set each model's own reasoning effort. Without one, the writer follows your normal settings, including the client's thinking slider (it sets the **writer**).
@@ -260,10 +258,10 @@ z-ai/glm-5.3-flash:high+nvidia/nemotron-3.5-lightning-30b-a3b:low@longform
 **Nicknames.** A nickname in `models.json` (`aliases`) may stand for a whole pair, so phones don't have to type the long line:
 
 ```json
-"aliases": { "glm-duo": "z-ai/glm-5.3-flash:high+nvidia/nemotron-3.5-lightning-30b-a3b:low" }
+"aliases": { "fast-duo": "minimaxai/minimax-m3.1-flash:high+nvidia/nemotron-3.5-lightning-30b-a3b:low" }
 ```
 
-Then just type `glm-duo`. Anything you type yourself beats the nickname (`glm-duo+self` uses the writer as its own planner).
+Then just type `fast-duo`. Anything you type yourself beats the nickname (`fast-duo+self` uses the writer as its own planner).
 
 **If the planner has any trouble** (error, timeout, empty reply, refusal) it is skipped and the writer answers alone, exactly like a normal request. The log says `[PLANNER n] skipped: ...`. A broken director never ruins the scene.
 

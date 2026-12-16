@@ -97,16 +97,17 @@ const STYLES = {
     key: 'reasoning_effort',
     map: { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', extra: 'xhigh', max: 'max' },
   },
-  // Inkling 2: top-level reasoning_effort, low to max. "none" for off is in NVIDIA's self-hosting guide but not in
-  // the hosted API's list, so if the hosted endpoint refuses it, "low" is sent instead.
+  // Inkling 2: top-level reasoning_effort. NVIDIA's self-hosting guide lists minimal to max; the hosted API's list
+  // starts at low, so if the hosted endpoint refuses "minimal", "low" is sent instead. Off also uses "minimal".
   inkling: {
     canOff: true,
     noFlags: true,
-    offValue: 'none',
+    offValue: 'minimal',
     offSafe: 'low',
     where: 'top',
     key: 'reasoning_effort',
-    map: { low: 'low', medium: 'medium', high: 'high', extra: 'xhigh', max: 'max' },
+    map: { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', extra: 'xhigh', max: 'max' },
+    safe: { minimal: 'low' },
   },
   // Nemotron: a thinking-token budget (top-level reasoning_budget).
   budget: { canOff: true, where: 'top', key: 'reasoning_budget', budget: true },
