@@ -1,6 +1,15 @@
 {
-  "_readme": "recommended = model names the proxy checks against NVIDIA's live list at startup and prints in the log. effort_style = how that model understands 'how hard to think' (deepseek, effort, strength, budget, stepfun, or none). levels = max_tokens floor and thinking budget per effort level: minimal, low, medium, high, extra, max (edit freely). aliases = optional short names you can type in your client instead of the real name (left empty on purpose).",
+  "_readme": "recommended = model names the proxy checks against NVIDIA's live list at startup and prints in the log. effort_style = how that model understands 'how hard to think' (deepseek, effort, strength, budget, stepfun, inkling, or none). levels = max_tokens floor and thinking budget per effort level: minimal, low, medium, high, extra, max (edit freely). aliases = optional short names you can type in your client instead of the real name (left empty on purpose).",
   "recommended": [
+    {
+      "id": "thinkingmachines/inkling-2-small",
+      "name": "Inkling 2 Small",
+      "effort_style": "inkling"
+    },
+    {
+      "id": "qwen/qwen4-35b-a3b",
+      "name": "Qwen4 35B"
+    },
     {
       "id": "moonshotai/kimi-k3.1-pro",
       "name": "Kimi K3.1 Pro",

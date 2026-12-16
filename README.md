@@ -3,7 +3,7 @@
 A small proxy that lets OpenAI-style clients (Janitor AI, SillyTavern, Lorebary) talk to NVIDIA NIM.
 
 - **No dependencies.** One `server.js`, Node 20+.
-- **You type the real model name** (like `deepseek-ai/deepseek-v4.1-flash`). No secret aliases, so a name always means what it says.
+- **You type the real model name** (like `thinkingmachines/inkling-2-small`). No secret aliases, so a name always means what it says.
 - **The log tells you which names are live.** At startup it asks NVIDIA for its model list and prints a ✓ or ✗ for each recommended model. Every request line shows the exact model used.
 - **Reasoning works.** Thinking is requested from the model, and the reasoning is shown in `<think>` tags (or hidden, or passed through, your choice).
 - **No silent model swapping.** If a model fails you get an error saying which one. Fallbacks are off unless you turn them on.
@@ -27,7 +27,7 @@ A small proxy that lets OpenAI-style clients (Janitor AI, SillyTavern, Lorebary)
 |---|---|
 | Proxy URL | `https://YOUR-DOMAIN/v1/chat/completions` |
 | API key | your `CLIENT_AUTH_KEY` (**not** your NVIDIA key) |
-| Model | a real name from the list below, e.g. `deepseek-ai/deepseek-v4.1-flash`. Add `:low`, `:high`, `:max` etc. on the end to set reasoning effort (see below). |
+| Model | a real name from the list below, e.g. `thinkingmachines/inkling-2-small`. Add `:low`, `:high`, `:max` etc. on the end to set reasoning effort (see below). |
 
 After changing any of these, reload the Janitor page. It caches the old settings.
 
@@ -87,14 +87,14 @@ Thinking tokens count against `max_tokens` and take time, so a model on full eff
 
 | Type this | Meaning |
 |---|---|
-| `deepseek-ai/deepseek-v4.1-flash:minimal` | barely think |
-| `deepseek-ai/deepseek-v4.1-flash:low` | think a little |
-| `deepseek-ai/deepseek-v4.1-flash:medium` | in between |
-| `deepseek-ai/deepseek-v4.1-flash:high` | think properly |
-| `deepseek-ai/deepseek-v4.1-flash:extra` | think harder ("extra high") |
-| `deepseek-ai/deepseek-v4.1-flash:max` | think as hard as the model allows |
-| `deepseek-ai/deepseek-v4.1-flash:off` | don't think at all (where the model allows it) |
-| `deepseek-ai/deepseek-v4.1-flash:default` | ignore any `REASONING_EFFORT` setting, behave as before |
+| `thinkingmachines/inkling-2-small:minimal` | barely think |
+| `thinkingmachines/inkling-2-small:low` | think a little |
+| `thinkingmachines/inkling-2-small:medium` | in between |
+| `thinkingmachines/inkling-2-small:high` | think properly |
+| `thinkingmachines/inkling-2-small:extra` | think harder ("extra high") |
+| `thinkingmachines/inkling-2-small:max` | think as hard as the model allows |
+| `thinkingmachines/inkling-2-small:off` | don't think at all (where the model allows it) |
+| `thinkingmachines/inkling-2-small:default` | ignore any `REASONING_EFFORT` setting, behave as before |
 
 The full ladder, lowest to highest, is `off`, `minimal`, `low`, `medium`, `high`, `extra`, `max`. The suffix is removed before the request goes to NVIDIA, and works with aliases (`short:high`).
 
@@ -110,16 +110,16 @@ Every response carries an `x-proxy-effort` header with the level that was actual
 
 Models don't agree on how to ask for this, so each one in `models.json` has an `effort_style`:
 
-| Level | `deepseek` | `stepfun` | `effort` | `strength` | `budget` | no style |
-|---|---|---|---|---|---|---|
-| `off` | thinking off | `none` | can't switch off, uses `low` | can't switch off, uses `low` | thinking off | thinking off |
-| `minimal` | number 10 | `minimal` | nothing lower, uses `low` | nothing lower, uses `low` | 256 thinking tokens | on |
-| `low` | `low` | `low` | `low` | `low` | 1024 tokens | on |
-| `medium` | number 37 | `medium` | `medium` | `medium` | 2048 tokens | on |
-| `high` | `high` | `high` | `high` | `high` | 4096 tokens | on |
-| `extra` | `xhigh` | `xhigh` | `high` (its top) | `xhigh` | 8192 tokens | on |
-| `max` | `max` | `max` | `high` (its top) | `xhigh` (its top) | 16384 tokens | on |
-| `max_tokens` raised to at least | 2048 / 4096 / 6144 / 8192 / 16384 / 32768 for minimal / low / medium / high / extra / max | | | | | |
+| Level | `deepseek` | `stepfun` | `effort` | `strength` | `budget` | no style | `inkling` |
+|---|---|---|---|---|---|---|---|
+| `off` | thinking off | `none` | can't switch off, uses `low` | can't switch off, uses `low` | thinking off | thinking off | `none` (`low` if refused) |
+| `minimal` | number 10 | `minimal` | nothing lower, uses `low` | nothing lower, uses `low` | 256 thinking tokens | on | uses `low` |
+| `low` | `low` | `low` | `low` | `low` | 1024 tokens | on | `low` |
+| `medium` | number 37 | `medium` | `medium` | `medium` | 2048 tokens | on | `medium` |
+| `high` | `high` | `high` | `high` | `high` | 4096 tokens | on | `high` |
+| `extra` | `xhigh` | `xhigh` | `high` (its top) | `xhigh` | 8192 tokens | on | `xhigh` |
+| `max` | `max` | `max` | `high` (its top) | `xhigh` (its top) | 16384 tokens | on | `max` |
+| `max_tokens` raised to at least | 2048 / 4096 / 6144 / 8192 / 16384 / 32768 for minimal / low / medium / high / extra / max | | | | | | |
 
 If a model lacks a level, the proxy uses the nearest one it has (rounding down, or up when nothing lower exists) and says so with a `[NOTE]` line. The `x-proxy-effort` header shows what was really used.
 
@@ -129,12 +129,12 @@ Which models use which style, and how sure I am:
 
 | Model | Style | Confidence |
 |---|---|---|
-| `deepseek-ai/deepseek-v4.1-flash` | `deepseek` | Good. NVIDIA's DeepSeek page and the model's docs show `reasoning_effort` inside `chat_template_kwargs` with low / high / xhigh / max. |
+| `thinkingmachines/inkling-2-small` | `inkling` | Fair. NVIDIA's API reference lists `reasoning_effort` low / medium / high / xhigh / max. `none` for off comes from the self-hosting guide, so the proxy falls back to `low` if it is refused. Not tested against the live endpoint. |
 | `openai/gpt-oss-20b` | `effort` | Good. NVIDIA's NIM docs list `reasoning_effort` low / medium / high for gpt-oss. |
 | `meta/muse-glimmer-30b` | `strength` | Good. NVIDIA's docs list `reasoning_strength` low / medium / high / xhigh and say its reasoning can't be turned off. |
 | the four `nvidia/nemotron-3...` models | `budget` | Fair. The `reasoning_budget` setting is documented for the Nemotron 3 family. I'm assuming the 3.5 models behave the same. |
 | `stepfun-ai/step-5-preview` | `stepfun` | Fair. NVIDIA's published schema leaves `reasoning_effort` out, but a live test of NVIDIA's endpoint (reported 2026-10-16) showed it accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. StepFun's own docs only list low / medium / high. Note: on this model the usual thinking flags are **not** an off switch (`enable_thinking: false` only hides the reasoning, it still gets generated and costs tokens), so the proxy doesn't send them and uses `reasoning_effort: none` for `:off` instead. |
-| GLM, MiniMax, Mistral, Gemma | none | I couldn't find a documented effort setting for these. `:off` / any level still toggles thinking and sets the token floor, but there is no "low" thinking for them. For these, `:off` is how you save tokens. |
+| GLM, MiniMax, Mistral, Gemma, Qwen4 | none | I couldn't find a documented effort setting for these. `:off` / any level still toggles thinking and sets the token floor, but there is no "low" thinking for them. For these, `:off` is how you save tokens. |
 
 **If a model rejects its effort setting** (a 400), the proxy retries without just that setting and keeps thinking on, then remembers that combination until restart. To give a model a style, add `"effort_style": "deepseek"` (or `effort`, `strength`, `budget`, `none`) to its entry in `models.json`. To change the token floors or budgets, edit `levels` there.
 
@@ -224,7 +224,7 @@ These tests use a mock, so they can't prove how NVIDIA's real models behave. The
 
 **Presets** (`presets.json`). Each preset has `system` (appended AFTER the character card's own prompt, so the card wins), `post` (pinned at the end of the last user message) and `retry` (a firmer nudge used after a refusal).
 - Default: `DEFAULT_PRESET=gritty`. Pick per request by typing the model as `z-ai/glm-5.3-flash@gritty`, `@longform` or `@plain` (off).
-- Combine with thinking effort: `deepseek-ai/deepseek-v4.1-flash@gritty:high`, or `:off` to switch thinking off.
+- Combine with thinking effort: `thinkingmachines/inkling-2-small@gritty:high`, or `:off` to switch thinking off.
 
 **Strict prompt following.** `PIN_RULES=true` (default) copies rule-like lines ("never", "always", "do not"...) from the card's system prompt and repeats them at the end of the context, where models obey them best.
 

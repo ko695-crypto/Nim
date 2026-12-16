@@ -97,6 +97,17 @@ const STYLES = {
     key: 'reasoning_effort',
     map: { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', extra: 'xhigh', max: 'max' },
   },
+  // Inkling 2: top-level reasoning_effort, low to max. "none" for off is in NVIDIA's self-hosting guide but not in
+  // the hosted API's list, so if the hosted endpoint refuses it, "low" is sent instead.
+  inkling: {
+    canOff: true,
+    noFlags: true,
+    offValue: 'none',
+    offSafe: 'low',
+    where: 'top',
+    key: 'reasoning_effort',
+    map: { low: 'low', medium: 'medium', high: 'high', extra: 'xhigh', max: 'max' },
+  },
   // Nemotron: a thinking-token budget (top-level reasoning_budget).
   budget: { canOff: true, where: 'top', key: 'reasoning_budget', budget: true },
 };
@@ -117,7 +128,11 @@ function resolveEffort(styleName, level) {
   let eff = level;
   let note = '';
   if (level === 'off') {
-    if (st.canOff) return { level: 'off', native: st.offValue !== undefined ? { where: st.where, key: st.key, value: st.offValue } : null, note };
+    if (st.canOff) {
+      const native = st.offValue !== undefined ? { where: st.where, key: st.key, value: st.offValue } : null;
+      if (native && st.offSafe !== undefined) native.safe = st.offSafe;
+      return { level: 'off', native, note };
+    }
     eff = 'low';
     note = 'this model cannot turn reasoning off, so "off" became "low"';
   }
