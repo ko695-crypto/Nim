@@ -13,13 +13,33 @@ A small proxy that lets OpenAI-style clients (Janitor AI, SillyTavern, Lorebary)
 
 ## Quick start (Railway)
 
-1. Put these files in a GitHub repo of your own, keeping the folder layout: `server.js`, `package.json`, `models.json`, `README.md`, `.gitignore`, and `test/run-tests.js`.
+1. Put the project in a GitHub repo of your own, keeping the folder layout shown under "Project layout" below.
 2. In Railway, point your service at that repo (Settings → Source). Your public domain and existing variables stay as they are.
 3. Add two variables:
    - `NIM_API_KEY`: your key from <https://build.nvidia.com/> (API keys).
    - `CLIENT_AUTH_KEY`: a password you make up, **16+ characters**. The proxy refuses to start without it, so strangers can't spend your NVIDIA quota.
 4. Wait for the deploy, then open the logs. You should see the model list with ✓ marks.
 5. Optional but recommended: in the Railway service settings, set the **Healthcheck Path** to `/health`. Railway then only switches traffic to a new deploy once it answers, so a bad deploy (for example a mistyped variable) never replaces the working one.
+
+## Project layout
+
+```
+Nim/
+├── server.js        the proxy itself
+├── duo.js           planner + writer (duo) mode
+├── filter.js        presets, rule pinning, refusal handling
+├── models.json      recommended models, effort styles, token floors, nicknames
+├── presets.json     writing presets (gritty, longform, ...)
+├── package.json     version and scripts (npm start, npm test)
+├── .env.example     every setting you can add as a variable on Railway
+├── .gitignore
+├── README.md
+└── test/
+    ├── duo.js       tests for duo mode
+    └── providers.js tests for NVIDIA + OpenRouter
+```
+
+Railway only needs everything outside `test/`. Variables are set in Railway, not in a file: `.env.example` is just a list of what exists.
 
 ## Janitor AI setup
 
@@ -134,7 +154,7 @@ Which models use which style, and how sure I am:
 | `stepfun-ai/step-5-preview` | `stepfun` | Fair. NVIDIA's published schema leaves `reasoning_effort` out, but a live test of NVIDIA's endpoint (reported 2026-10-16) showed it accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. StepFun's own docs only list low / medium / high. Note: on this model the usual thinking flags are **not** an off switch (`enable_thinking: false` only hides the reasoning, it still gets generated and costs tokens), so the proxy doesn't send them and uses `reasoning_effort: none` for `:off` instead. |
 | GLM, MiniMax, Mistral, Laguna, Qwen4 | none | I couldn't find a documented effort setting for these. `:off` / any level still toggles thinking and sets the token floor, but there is no "low" thinking for them. For these, `:off` is how you save tokens. |
 
-**If a model rejects its effort setting** (a 400), the proxy retries without just that setting and keeps thinking on, then remembers that combination until restart. To give a model a style, add `"effort_style": "inkling"` (or `stepfun`, `effort`, `strength`, `budget`, `deepseek`, `none`) to its entry in `models.json`. To change the token floors or budgets, edit `levels` there.
+**If a model rejects its effort setting** (a 400), the proxy retries without just that setting and keeps thinking on, then remembers that combination until restart. To give a model a style, add `"effort_style": "inkling"` (or `openrouter`, `stepfun`, `effort`, `strength`, `budget`, `deepseek`, `none`) to its entry in `models.json`. To change the token floors or budgets, edit `levels` there.
 
 **What this can't do:** it can't force a model to stop thinking part-way. Effort and budget are requests the model follows; a model with no style can only be switched fully on or off.
 
@@ -210,7 +230,10 @@ Prompts and replies are never logged, only names, sizes and timings.
 
 ## Tests
 
-`npm test` runs the proxy against a fake NIM server (no network or API key needed). It checks auth, streaming, all three reasoning modes, every effort style and level, the thinking-flag / effort / `max_tokens` retries, 429 retries, fallback, the startup check and bad settings. The test file lives in `test/`, because `npm test` and the test itself both expect it there.
+`npm test` runs two test files against fake servers (no network or API key needed):
+
+- `test/duo.js`: duo mode (the planner and writer, the brief, cooldown, fallbacks).
+- `test/providers.js`: the NVIDIA + OpenRouter setup (the `or/` prefix, key rotation, effort settings, 402 and daily-cap handling, mixed duo pairs).
 
 These tests use a mock, so they can't prove how NVIDIA's real models behave. The first real deploy is the real test. If something misbehaves, the `[REQ]`, `[DONE]` and `[FAIL]` lines in your Railway log are the best thing to look at.
 
@@ -291,3 +314,23 @@ Then just type `fast-duo`. Anything you type yourself beats the nickname (`fast-
 - **Pick a small, fast planner.** Models with few *active* parameters (the `a3b` / `e4b` ones) answer far quicker than the 120B-550B ones, and the planner only writes ~200 words.
 - **Thinking costs the most.** A thinking writer can spend 80%+ of its tokens on reasoning. `:off` (or the slider on off/low) on the writer cuts that.
 - **Give slow models a way out.** Set `FALLBACK_MODELS` to one or two fast models, and lower `UPSTREAM_TIMEOUT_MS` (try `120000`) so a stuck request fails over instead of waiting 5 minutes. For non-streaming requests this timer covers the whole reply, so don't set it too low.
+
+## v1.6 additions: OpenRouter as a second provider
+
+The proxy can now send requests to **OpenRouter** as well as NVIDIA NIM. Type `or/` in front of an OpenRouter model id and that request goes to OpenRouter; everything else still goes to NVIDIA exactly as before.
+
+1. Make a key at openrouter.ai/keys and add it in Railway as `OPENROUTER_API_KEYS` (several keys separated by commas are rotated). `NIM_API_KEYS` stays as it is, or can be left out if you only use `or/` models.
+2. Type the model like this in the model field: `or/deepseek/deepseek-v4.1-flash`. Effort suffixes work the same way: `or/deepseek/deepseek-v4.1-flash:off`.
+3. It mixes with duo mode and fallbacks across providers, for example `or/deepseek/deepseek-v4.1-flash:off+nvidia/nemotron-3.5-super-vl-120b-a12b:minimal`, or `FALLBACK_MODELS=or/deepseek/deepseek-v4.1-flash,qwen/qwen4-35b-a3b`.
+
+How thinking is controlled on OpenRouter: it has one unified setting, `reasoning.effort`. `:off` sends `none`; a model that must reason refuses that, and the proxy then sends `low` instead. `:minimal`, `:low`, `:medium`, `:high`, `:extra` (sent as `xhigh`) and `:max` map straight across. The NVIDIA-only thinking flags are never sent to OpenRouter.
+
+**Free models on OpenRouter (the `:free` ones, like `or/google/gemma-4-31b-it:free`):**
+- 20 requests a minute, and 50 a day (1,000 a day after buying $10 of credits once). Duo mode uses 2 requests per message.
+- A second key or a second account does **not** raise those limits: OpenRouter counts them globally. Key rotation only helps with paid use.
+- When the daily cap is hit the proxy does not wait or retry; the fallback model answers straight away.
+- A negative credit balance blocks even free models (HTTP 402).
+
+**Paid models** have no request cap from OpenRouter itself, so they avoid the queue errors you see with busy free NVIDIA models. The recommended list includes DeepSeek V4.1 Flash, GLM 5.4, Kimi K3.1 Pro and GLM 5.3 Flash (all paid; check the price on openrouter.ai before using them).
+
+Log lines: the startup banner shows whether OpenRouter is on, `[KEY]` lines say which provider's key was switched, and a 402 reads "out of credits". Both providers count in `/v1/models`.

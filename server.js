@@ -109,6 +109,17 @@ const STYLES = {
     map: { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', extra: 'xhigh', max: 'max' },
     safe: { minimal: 'low' },
   },
+  // OpenRouter (models typed as or/...): one unified setting, reasoning.effort. "none" turns reasoning off, but models
+  // that must reason refuse it, so the proxy then sends "low" instead.
+  openrouter: {
+    canOff: true,
+    noFlags: true,
+    offValue: 'none',
+    offSafe: 'low',
+    where: 'reasoning',
+    key: 'effort',
+    map: { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', extra: 'xhigh', max: 'max' },
+  },
   // Nemotron: a thinking-token budget (top-level reasoning_budget).
   budget: { canOff: true, where: 'top', key: 'reasoning_budget', budget: true },
 };
@@ -167,6 +178,9 @@ const CONFIG = {
   presetsFile: env.PRESETS_FILE || path.join(__dirname, 'presets.json'),
   clientKey: (env.CLIENT_AUTH_KEY || '').trim(),
   baseUrl: (env.NIM_BASE_URL || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, ''),
+  // OpenRouter (optional): models typed as or/<openrouter id>, e.g. or/google/gemma-4-31b-it:free
+  orKeys: (env.OPENROUTER_API_KEYS || env.OPENROUTER_API_KEY || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean),
+  orBaseUrl: (env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').trim().replace(/\/+$/, ''),
   reasoning: (env.REASONING || 'show').trim().toLowerCase(), // show | hide | passthrough
   thinking: (env.THINKING || 'on').trim().toLowerCase(), // on | off | default
   effort: parseLevel(env.REASONING_EFFORT || 'default'), // default | off | low | medium | high | extra | max
@@ -190,8 +204,8 @@ const CONFIG = {
   modelsFile: env.MODELS_FILE || path.join(__dirname, 'models.json'),
 };
 
-if (!CONFIG.keys.length) {
-  configProblems.push('NIM_API_KEYS is not set (put several keys separated by commas to rotate them; a single NIM_API_KEY also works). Add it in your host\'s variables (your key from build.nvidia.com).');
+if (!CONFIG.keys.length && !CONFIG.orKeys.length) {
+  configProblems.push('NIM_API_KEYS is not set (put several keys separated by commas to rotate them; a single NIM_API_KEY also works). Add it in your host\'s variables (your key from build.nvidia.com). OPENROUTER_API_KEYS alone also works if you only use or/... models.');
 }
 if (!CONFIG.clientKey) {
   configProblems.push('CLIENT_AUTH_KEY is not set. Make up a password of 16+ characters, add it as a variable, and paste the same value into your client\'s API key field.');
@@ -241,7 +255,20 @@ for (const m of RECOMMENDED) {
   if (STYLES[m.effort_style]) STYLE_OF[m.id] = m.effort_style;
   else console.error(`[MODELS] ${m.id}: unknown effort_style "${m.effort_style}" (use ${Object.keys(STYLES).join(', ')}). Ignoring it.`);
 }
-const styleFor = (model) => STYLE_OF[model] || 'none';
+// ---------------------------------------------------------------- providers
+// "or/<id>" goes to OpenRouter (the "or/" is dropped before sending); everything else goes to NVIDIA NIM.
+const OR_PREFIX = 'or/';
+const isOR = (m) => String(m || '').toLowerCase().startsWith(OR_PREFIX);
+const upstreamId = (m) => (isOR(m) ? String(m).slice(OR_PREFIX.length) : m);
+const PROVIDERS = {
+  nim: { name: 'NVIDIA', baseUrl: CONFIG.baseUrl, keys: CONFIG.keys, idx: 0 },
+  or: { name: 'OpenRouter', baseUrl: CONFIG.orBaseUrl, keys: CONFIG.orKeys, idx: 0 },
+};
+const providerOf = (m) => (isOR(m) ? PROVIDERS.or : PROVIDERS.nim);
+const nextKey = (p) => p.keys[p.idx++ % p.keys.length]; // round-robin per provider
+const OR_DAILY_RE = /per[- ]day|daily|free-models-per-day/i; // OpenRouter's daily cap on :free models: waiting won't help
+
+const styleFor = (model) => STYLE_OF[model] || (isOR(model) ? 'openrouter' : 'none');
 
 function resolveModel(name) {
   const n = String(name || '').trim();
@@ -265,8 +292,6 @@ const CLIENT_KEY_HASH = sha256(CONFIG.clientKey);
 const F = require('./filter');
 const D = require('./duo');
 const PRESETS = F.loadPresets(CONFIG.presetsFile);
-let keyIdx = 0;
-const nextKey = () => CONFIG.keys[keyIdx++ % CONFIG.keys.length]; // round-robin
 
 function isAuthorized(req) {
   const h = String(req.headers['authorization'] || '');
@@ -338,6 +363,7 @@ let live = null; // { ids:Set, list:[], at:number }
 const LIVE_TTL_MS = 10 * 60 * 1000;
 
 async function fetchLiveModels(force) {
+  if (!CONFIG.keys.length) throw new Error('no NVIDIA keys are set');
   if (!force && live && Date.now() - live.at < LIVE_TTL_MS) return live;
   const r = await fetch(`${CONFIG.baseUrl}/models`, {
     headers: { Authorization: `Bearer ${CONFIG.keys[0]}` },
@@ -350,41 +376,68 @@ async function fetchLiveModels(force) {
   return live;
 }
 
+// OpenRouter's model list is public (no key needed).
+async function fetchOrModels() {
+  const r = await fetch(`${CONFIG.orBaseUrl}/models`, { signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error(`OpenRouter answered HTTP ${r.status}`);
+  const j = await r.json();
+  return new Set((j.data || []).map((m) => m && m.id).filter(Boolean));
+}
+
 async function startupCheck() {
   if (CONFIG.skipValidation) {
     console.log('[MODELS] Startup check skipped (SKIP_VALIDATION is set).');
     return;
   }
-  console.log('[MODELS] Asking NVIDIA which models are live right now...');
-  let data;
-  try {
-    data = await fetchLiveModels(true);
-  } catch (e) {
-    console.error(`[MODELS] Could not fetch NVIDIA's model list: ${e.message}`);
-    console.error('[MODELS] The proxy still works; the check will retry on the next /v1/models request.');
-    return;
+  let data = null;
+  let orIds = null;
+  if (CONFIG.keys.length) {
+    console.log('[MODELS] Asking NVIDIA which models are live right now...');
+    try {
+      data = await fetchLiveModels(true);
+      console.log(`[MODELS] NVIDIA lists ${data.ids.size} models in total.`);
+    } catch (e) {
+      console.error(`[MODELS] Could not fetch NVIDIA's model list: ${e.message}`);
+      console.error('[MODELS] The proxy still works; the check will retry on the next /v1/models request.');
+    }
   }
-  console.log(`[MODELS] NVIDIA lists ${data.ids.size} models in total.`);
+  if (CONFIG.orKeys.length) {
+    console.log('[MODELS] Asking OpenRouter which models are live right now...');
+    try {
+      orIds = await fetchOrModels();
+      console.log(`[MODELS] OpenRouter lists ${orIds.size} models in total.`);
+    } catch (e) {
+      console.error(`[MODELS] Could not fetch OpenRouter's model list: ${e.message}`);
+    }
+  }
+  if (!data && !orIds) return;
   const good = [];
   for (const m of RECOMMENDED) {
-    if (data.ids.has(m.id)) {
+    const orModel = isOR(m.id);
+    const set = orModel ? orIds : data && data.ids;
+    if (!set) continue; // that provider is not set up (or could not be reached)
+    const has = set.has(upstreamId(m.id));
+    if (has) {
       good.push(m.id);
       console.log(`[MODELS]  ✓ ${m.id}${m.name ? '  (' + m.name + ')' : ''}`);
     } else {
-      console.error(`[MODELS]  ✗ ${m.id}  - NOT on NVIDIA's list right now (removed or renamed). Don't use it.`);
+      console.error(`[MODELS]  ✗ ${m.id}  - NOT on ${orModel ? "OpenRouter's" : "NVIDIA's"} list right now (removed or renamed). Don't use it.`);
     }
   }
   if (good.length) {
     console.log('[MODELS] Type one of the ✓ names above into your client\'s model field.');
   }
   for (const [alias, target] of Object.entries(ALIASES)) {
-    const ok = data.ids.has(target);
+    const t = String(target).split('+')[0].replace(/:[A-Za-z-]+$/, '');
+    const set = isOR(t) ? orIds : data && data.ids;
+    if (!set) continue;
+    const ok = set.has(upstreamId(t));
     console.log(`[MODELS]  alias "${alias}" -> ${target} ${ok ? '✓' : '✗ (target not live)'}`);
   }
-  if (CONFIG.logAllModels) {
+  if (data && CONFIG.logAllModels) {
     console.log('[MODELS] Everything NVIDIA lists:');
     for (const id of [...data.list].sort()) console.log(`[MODELS]   ${id}`);
-  } else {
+  } else if (data) {
     console.log('[MODELS] To see all of them, open /v1/models on this proxy, or set LOG_ALL_MODELS=true.');
   }
 }
@@ -598,7 +651,7 @@ const warnedNoStyle = new Set();
 // (true = preferred value, 'safe' = the named fallback value, false = leave it out).
 // opts.bump: raise a low max_tokens. level: a requested effort level, or 'default' for none.
 function buildPayload(body, model, opts, level) {
-  const payload = Object.assign({}, body, { model });
+  const payload = Object.assign({}, body, { model: upstreamId(model) });
   const tweaks = [];
   const eff = infoFor(model, level);
   const mode = eff ? (eff.level === 'off' ? 'off' : 'on') : CONFIG.thinking;
@@ -615,6 +668,9 @@ function buildPayload(body, model, opts, level) {
     if (n.where === 'kwargs') {
       payload.chat_template_kwargs = Object.assign({}, payload.chat_template_kwargs, { [n.key]: value });
       tweaks.push(`${n.key}=${value}`);
+    } else if (n.where === 'reasoning') {
+      payload.reasoning = Object.assign({}, payload.reasoning && typeof payload.reasoning === 'object' ? payload.reasoning : {}, { [n.key]: value });
+      tweaks.push(`reasoning.${n.key}=${value}`);
     } else if (payload[n.key] === undefined) {
       payload[n.key] = value;
       tweaks.push(`${n.key}=${value}`);
@@ -712,10 +768,10 @@ async function handleChat(req, res) {
   console.log(
     `[REQ ${id}] model=${primary}${requested !== primary ? ` (alias "${requested}")` : ''} stream=${wantStream} ${level !== 'default' ? `effort=${level}` : `thinking=${CONFIG.thinking}`} reasoning=${CONFIG.reasoning} messages=${body.messages.length}${plan ? ` planner=${plan.name}${plan.self ? ' (self)' : ''}` : ''}`
   );
-  if (plan && live && !live.ids.has(plan.name)) {
+  if (plan && live && !isOR(plan.name) && !live.ids.has(plan.name)) {
     console.error(`[WARN ${id}] planner "${plan.name}" is not on NVIDIA's model list as of the last check; it will probably be skipped.`);
   }
-  if (live && !live.ids.has(primary)) {
+  if (live && !isOR(primary) && !live.ids.has(primary)) {
     console.error(`[WARN ${id}] "${primary}" is not on NVIDIA's model list as of the last check; it will probably fail.`);
   }
 
@@ -724,18 +780,19 @@ async function handleChat(req, res) {
     ctx.abortCtl = ctl;
     let timedOut = false;
     const limit = timeoutMs || CONFIG.timeoutMs;
+    const prov = providerOf(model);
     const timer = setTimeout(() => {
       timedOut = true;
       ctl.abort();
     }, limit);
     try {
-      const r = await fetch(`${CONFIG.baseUrl}/chat/completions`, {
+      const r = await fetch(`${prov.baseUrl}/chat/completions`, {
         method: 'POST',
-        headers: {
+        headers: Object.assign({
           Authorization: `Bearer ${key}`,
           'Content-Type': 'application/json',
           Accept: payload.stream ? 'text/event-stream' : 'application/json',
-        },
+        }, prov === PROVIDERS.or ? { 'X-Title': 'nim-proxy' } : {}),
         body: JSON.stringify(payload),
         signal: ctl.signal,
       });
@@ -747,15 +804,15 @@ async function handleChat(req, res) {
         status: r.status,
         message: extractMessage(text),
         model,
-        retryable: r.status === 429 || r.status === 404 || r.status >= 500,
+        retryable: r.status === 429 || r.status === 404 || r.status >= 500 || (prov === PROVIDERS.or && r.status === 402), // 402 = out of credits: let a fallback take over
         retryAfterMs: parseRetryAfter(r.headers.get('retry-after')),
       };
     } catch (e) {
       clearTimeout(timer);
       if (ctx.clientGone) return { ok: false, status: 0, message: 'client disconnected', model, retryable: false };
       const why = timedOut
-        ? `NVIDIA did not answer within ${Math.round(limit / 1000)}s`
-        : `could not reach NVIDIA (${(e.cause && e.cause.code) || e.message})`;
+        ? `${prov.name} did not answer within ${Math.round(limit / 1000)}s`
+        : `could not reach ${prov.name} (${(e.cause && e.cause.code) || e.message})`;
       return { ok: false, status: 0, message: why, model, retryable: true };
     }
   }
@@ -771,15 +828,22 @@ async function handleChat(req, res) {
   async function send(model, payload, so) {
     so = so || {};
     const maxRetries = so.rateRetries !== undefined ? so.rateRetries : CONFIG.rateLimitRetries;
-    let key = nextKey();
+    const prov = providerOf(model);
+    if (!prov.keys.length) {
+      const hint = prov === PROVIDERS.or ? 'OPENROUTER_API_KEYS' : 'NIM_API_KEYS';
+      return { ok: false, status: 0, message: `no ${prov.name} key is set on the proxy (add ${hint})`, model, retryable: true };
+    }
+    let key = nextKey(prov);
     let switched = 0;
     for (let n = 0; ; ) {
       const r = await sendUpstream(model, payload, key, so.timeoutMs);
       if (r.ok || ctx.clientGone) return r;
-      if ([401, 403, 429].includes(r.status) && switched < CONFIG.keys.length - 1) {
+      // OpenRouter's daily cap on :free models is global to the account: another key or a wait changes nothing.
+      if (r.status === 429 && prov === PROVIDERS.or && OR_DAILY_RE.test(r.message || '')) return r;
+      if ([401, 403, 429].includes(r.status) && switched < prov.keys.length - 1) {
         switched++;
-        key = nextKey();
-        console.error(`[KEY ${id}] ${model} answered ${r.status}; switching to the next key (${switched}/${CONFIG.keys.length - 1}).`);
+        key = nextKey(prov);
+        console.error(`[KEY ${id}] ${model} answered ${r.status}; switching to the next ${prov.name} key (${switched}/${prov.keys.length - 1}).`);
         continue;
       }
       if (r.status !== 429 || n >= maxRetries) return r;
@@ -814,7 +878,7 @@ async function handleChat(req, res) {
     const mem = effKey ? noEffort.get(effKey) : undefined;
     const effort = mem === 'none' ? false : mem === 'safe' ? 'safe' : true;
     const hasSafe = !!(info && info.native && info.native.safe !== undefined);
-    const { payload, tweaks } = buildPayload(b, model, { flags, effort, bump: flags }, lv);
+    const { payload, tweaks } = buildPayload(b, model, { flags, effort, bump: flags || isOR(model) }, lv);
     const sentSafe = effort === 'safe';
     if (tweaks.length) console.log(`[REQ ${id}] sending ${model} with: ${tweaks.join(', ')}`);
     const first = await send(model, payload, so);
@@ -962,18 +1026,24 @@ async function handleChat(req, res) {
     let status;
     let message;
     const s = result.status;
+    const pv = providerOf(result.model);
     if (s === 401 || s === 403) {
       status = 502;
-      message = `NVIDIA rejected every NIM key stored on the proxy (HTTP ${s}). Generate fresh keys at build.nvidia.com and update NIM_API_KEYS.`;
+      message = pv === PROVIDERS.or
+        ? `OpenRouter rejected every key stored on the proxy (HTTP ${s}). Check OPENROUTER_API_KEYS at openrouter.ai/keys.`
+        : `NVIDIA rejected every NIM key stored on the proxy (HTTP ${s}). Generate fresh keys at build.nvidia.com and update NIM_API_KEYS.`;
+    } else if (s === 402 && pv === PROVIDERS.or) {
+      status = 502;
+      message = `OpenRouter says the account is out of credits (HTTP 402) for ${result.model}: ${result.message}. A negative balance blocks even :free models until you add credits.`;
     } else if (s === 404) {
       status = 404;
-      message = `NVIDIA says model "${result.model}" was not found: ${result.message}.${goodNamesHint()}`;
+      message = `${pv.name} says model "${result.model}" was not found: ${result.message}.${pv === PROVIDERS.nim ? goodNamesHint() : ''}`;
     } else if (s === 400 || s === 422 || s === 429) {
       status = s === 422 ? 400 : s;
-      message = `${result.model}: NVIDIA returned ${s}: ${result.message}`;
+      message = `${result.model}: ${pv.name} returned ${s}: ${result.message}`;
     } else {
       status = 502;
-      message = `${result.model}: ${s ? 'NVIDIA returned ' + s + ': ' : ''}${result.message}`;
+      message = `${result.model}: ${s ? pv.name + ' returned ' + s + ': ' : ''}${result.message}`;
     }
     console.error(`[FAIL ${id}] model=${result.model} status=${s || 'none'} after ${secs(Date.now() - t0)}: ${result.message}`);
     return sendError(res, status, `[nim-proxy] ${message}`, 'upstream_error');
@@ -1015,7 +1085,7 @@ async function handleChat(req, res) {
   } catch (e) {
     if (!ctx.clientGone) {
       console.error(`[FAIL ${id}] model=${model} broke while reading the reply: ${e.message}`);
-      if (!res.headersSent) sendError(res, 502, `[nim-proxy] ${model}: connection to NVIDIA broke (${e.message})`, 'upstream_error');
+      if (!res.headersSent) sendError(res, 502, `[nim-proxy] ${model}: connection to ${providerOf(model).name} broke (${e.message})`, 'upstream_error');
       else res.end();
     }
     return;
@@ -1137,9 +1207,9 @@ async function pipeStream(ctx, upstream, res, extraHeaders, stats, id) {
     }
   } catch (e) {
     if (!ctx.clientGone) {
-      const msg = ctx.stalled ? `no data from NVIDIA for ${Math.round(CONFIG.stallMs / 1000)}s` : e.message;
+      const msg = ctx.stalled ? `no data from the provider for ${Math.round(CONFIG.stallMs / 1000)}s` : e.message;
       console.error(`[FAIL ${id}] stream broke: ${msg}`);
-      write(`data: ${JSON.stringify({ error: { message: `[nim-proxy] stream from NVIDIA broke: ${msg}`, type: 'upstream_error' } })}\n\n`);
+      write(`data: ${JSON.stringify({ error: { message: `[nim-proxy] stream from the provider broke: ${msg}`, type: 'upstream_error' } })}\n\n`);
       write('data: [DONE]\n\n');
     }
   } finally {
@@ -1153,18 +1223,21 @@ async function pipeStream(ctx, upstream, res, extraHeaders, stats, id) {
 
 async function handleModels(res) {
   let ids = [];
-  try {
-    ids = (await fetchLiveModels(false)).list;
-  } catch (e) {
-    if (live) ids = live.list;
-    else ids = RECOMMENDED.map((m) => m.id);
+  if (CONFIG.keys.length) {
+    try {
+      ids = (await fetchLiveModels(false)).list;
+    } catch (e) {
+      if (live) ids = live.list;
+      else ids = RECOMMENDED.map((m) => m.id).filter((m) => !isOR(m));
+    }
   }
-  const first = RECOMMENDED.map((m) => m.id).filter((m) => ids.includes(m));
+  const orFirst = CONFIG.orKeys.length ? RECOMMENDED.map((m) => m.id).filter(isOR) : [];
+  const first = [...RECOMMENDED.map((m) => m.id).filter((m) => ids.includes(m)), ...orFirst];
   const rest = ids.filter((m) => !first.includes(m)).sort();
   const all = [...first, ...rest, ...Object.keys(ALIASES)];
   sendJson(res, 200, {
     object: 'list',
-    data: all.map((mid) => ({ id: mid, object: 'model', created: 0, owned_by: mid.split('/')[0] || 'nvidia' })),
+    data: all.map((mid) => ({ id: mid, object: 'model', created: 0, owned_by: isOR(mid) ? 'openrouter' : mid.split('/')[0] || 'nvidia' })),
   });
 }
 
@@ -1238,7 +1311,8 @@ process.on('SIGTERM', () => {
 
 server.listen(CONFIG.port, '0.0.0.0', () => {
   console.log(`[PROXY] nim-proxy v${VERSION} listening on port ${CONFIG.port}`);
-  console.log(`[PROXY] NVIDIA endpoint: ${CONFIG.baseUrl}`);
+  console.log(`[PROXY] NVIDIA endpoint: ${CONFIG.baseUrl}${CONFIG.keys.length ? ` (${CONFIG.keys.length} key${CONFIG.keys.length > 1 ? 's' : ''})` : ' (no keys set)'}`);
+  console.log(`[PROXY] OpenRouter: ${CONFIG.orKeys.length ? `${CONFIG.orBaseUrl} (${CONFIG.orKeys.length} key${CONFIG.orKeys.length > 1 ? 's' : ''}); type or/<model id> to use it` : 'off (set OPENROUTER_API_KEYS to turn it on)'}`);
   console.log(`[PROXY] Reasoning output: ${CONFIG.reasoning} | thinking requests: ${CONFIG.thinking}${CONFIG.thinking === 'on' && CONFIG.minMaxTokens > 0 ? ` (max_tokens raised to at least ${CONFIG.minMaxTokens})` : ''}`);
   console.log(`[PROXY] Reasoning effort: ${CONFIG.effort === 'default' ? 'not set (add ":low", ":high", ":max"... to the model name, or set REASONING_EFFORT)' : `${CONFIG.effort} unless the model name or client says otherwise`}`);
   console.log(`[PROXY] Fallback models: ${FALLBACKS.length ? FALLBACKS.join(', ') : 'none (a failing model returns an error)'}`);

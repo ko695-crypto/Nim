@@ -1,5 +1,5 @@
 {
-  "_readme": "recommended = model names the proxy checks against NVIDIA's live list at startup and prints in the log. effort_style = how that model understands 'how hard to think' (deepseek, effort, strength, budget, stepfun, inkling, or none). levels = max_tokens floor and thinking budget per effort level: minimal, low, medium, high, extra, max (edit freely). aliases = optional short names you can type in your client instead of the real name (left empty on purpose).",
+  "_readme": "recommended = model names the proxy checks against NVIDIA's (or, for names starting with or/, OpenRouter's) live list at startup and prints in the log. effort_style = how that model understands 'how hard to think' (deepseek, effort, strength, budget, stepfun, inkling, openrouter, or none). levels = max_tokens floor and thinking budget per effort level: minimal, low, medium, high, extra, max (edit freely). aliases = optional short names you can type in your client instead of the real name (left empty on purpose).",
   "recommended": [
     {
       "id": "thinkingmachines/inkling-2-small",
@@ -60,6 +60,26 @@
     {
       "id": "poolside/laguna-xs-2.1",
       "name": "Laguna XS 2.1"
+    },
+    {
+      "id": "or/deepseek/deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash (OpenRouter, paid)",
+      "effort_style": "openrouter"
+    },
+    {
+      "id": "or/z-ai/glm-5.4",
+      "name": "GLM 5.4 (OpenRouter, paid)",
+      "effort_style": "openrouter"
+    },
+    {
+      "id": "or/moonshotai/kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro (OpenRouter, paid)",
+      "effort_style": "openrouter"
+    },
+    {
+      "id": "or/z-ai/glm-5.3-flash",
+      "name": "GLM 5.3 Flash (OpenRouter, paid)",
+      "effort_style": "openrouter"
     }
   ],
   "levels": {
