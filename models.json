@@ -1,5 +1,5 @@
 {
-  "_readme": "recommended = model names the proxy checks against NVIDIA's (or, for names starting with or/, OpenRouter's) live list at startup and prints in the log. effort_style = how that model understands 'how hard to think' (deepseek, effort, strength, budget, stepfun, inkling, openrouter, or none). levels = max_tokens floor and thinking budget per effort level: minimal, low, medium, high, extra, max (edit freely). aliases = optional short names you can type in your client instead of the real name (left empty on purpose).",
+  "_readme": "recommended = model names the proxy checks against NVIDIA's (or, for names starting with or/, OpenRouter's) live list at startup and prints in the log. effort_style = how that model understands 'how hard to think' (deepseek, effort, strength, budget, stepfun, inkling, openrouter, or none). efforts (optional) = the exact words a model takes, e.g. [\"none\", \"high\"]; the proxy then sends the closest one. levels = max_tokens floor and thinking budget per effort level: minimal, low, medium, high, extra, max (edit freely). aliases = optional short names you can type in your client instead of the real name (left empty on purpose).",
   "recommended": [
     {
       "id": "thinkingmachines/inkling-2-small",

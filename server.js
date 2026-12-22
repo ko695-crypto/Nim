@@ -71,7 +71,8 @@ const LEVEL_CFG = {
 
 const STYLES = {
   // No known effort setting. Levels only turn thinking on/off and set the max_tokens floor.
-  none: { canOff: true },
+  // "off" also sends reasoning_effort=none, for models whose off switch is that word; refusals are learned from.
+  none: { canOff: true, offValue: 'none', where: 'top', key: 'reasoning_effort' },
   // DeepSeek V4.x: chat_template_kwargs.reasoning_effort. Its named steps are low/high/xhigh/max, and it also
   // takes a plain number 1-100, which fills the gaps (minimal and medium). If the endpoint refuses a number,
   // "safe" is the named step sent instead.
@@ -159,13 +160,65 @@ function resolveEffort(styleName, level) {
   return { level: pick, native, note };
 }
 
+// ---------------------------------------------------------------- per-model effort words
+// Models name their levels differently ("none", "minimal", "max"...). When the proxy knows which words a model takes,
+// it sends the closest one. It knows them from, in order: what the model's own error message said (learned),
+// "efforts" in models.json, and OpenRouter's published model list.
+const WORD_RANK = { none: 0, off: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6 };
+const LEVEL_RANK = { off: 0, minimal: 1, low: 2, medium: 3, high: 4, extra: 5, max: 6 };
+const EFFORTS_OF = {}; // from models.json
+const learnedEfforts = new Map(); // from error messages, until restart
+let orReasoning = null; // OpenRouter model id -> its "reasoning" object (or null for a model that doesn't reason)
+
+function wordsFor(model) {
+  if (learnedEfforts.has(model)) return learnedEfforts.get(model);
+  if (EFFORTS_OF[model]) return EFFORTS_OF[model];
+  if (!isOR(model) || !orReasoning || !orReasoning.has(upstreamId(model))) return null;
+  const r = orReasoning.get(upstreamId(model));
+  if (!r) return []; // not a reasoning model: send no setting at all
+  let words = Array.isArray(r.supported_efforts) ? r.supported_efforts.filter(Boolean) : Object.keys(WORD_RANK).filter((w) => w !== 'off');
+  words = words.filter((w) => w !== 'none');
+  return r.mandatory ? words : ['none', ...words];
+}
+
+// Off -> the model's off word, or its lowest setting. Other levels -> same or next lower word, never "off".
+function fitWord(level, words) {
+  const known = words.map((w) => String(w).toLowerCase()).filter((w) => WORD_RANK[w] !== undefined).sort((x, y) => WORD_RANK[x] - WORD_RANK[y]);
+  if (!known.length) return null;
+  const on = known.filter((w) => WORD_RANK[w] > 0);
+  if (level === 'off' || !on.length) return known[0];
+  const under = on.filter((w) => WORD_RANK[w] <= LEVEL_RANK[level]);
+  return under.length ? under[under.length - 1] : on[0];
+}
+
+// Reads the accepted words out of an error such as "Input should be 'none' or 'high'".
+function parseEfforts(message, sent) {
+  const text = String(message || '');
+  if (!/effort/i.test(text)) return null;
+  const m = /supported|allowed|accepted|valid|expected|permitted|must be|should be|one of/i.exec(text);
+  if (!m) return null;
+  const found = text.slice(m.index).toLowerCase().match(/\b(none|off|minimal|low|medium|high|xhigh|max)\b/g) || [];
+  const words = [...new Set(found)].filter((w) => w !== sent);
+  return words.length ? words : null;
+}
+
 // The effort info for a model, or null when no level applies. THINKING=off counts as level "off"
 // for models whose off switch is an effort value (the thinking flags don't work on them).
 function infoFor(model, level) {
-  const style = STYLES[styleFor(model)];
+  const styleName = styleFor(model);
+  const style = STYLES[styleName];
+  const words = wordsFor(model);
   let l = level;
-  if (l === 'default' && CONFIG.thinking === 'off' && style.offValue !== undefined) l = 'off';
-  return l === 'default' ? null : resolveEffort(styleFor(model), l);
+  if (l === 'default' && CONFIG.thinking === 'off' && (style.offValue !== undefined || words)) l = 'off';
+  if (l === 'default') return null;
+  const info = resolveEffort(styleName, l);
+  if (!words || style.budget) return info;
+  const value = fitWord(l, words);
+  if (value === null) return { level: l, native: null, note: '' };
+  const where = style.where || (isOR(model) ? 'reasoning' : 'top');
+  const key = style.key || (isOR(model) ? 'effort' : 'reasoning_effort');
+  const same = value === l || (l === 'off' && WORD_RANK[value] === 0) || (l === 'extra' && value === 'xhigh');
+  return { level: l, native: { where, key, value }, note: same ? '' : `this model takes "${value}" for "${l}"` };
 }
 
 const CONFIG = {
@@ -251,6 +304,7 @@ try {
   console.error(`[MODELS] Could not read ${CONFIG.modelsFile}: ${e.message} (continuing without it)`);
 }
 for (const m of RECOMMENDED) {
+  if (Array.isArray(m.efforts)) EFFORTS_OF[m.id] = m.efforts;
   if (m.effort_style === undefined) continue;
   if (STYLES[m.effort_style]) STYLE_OF[m.id] = m.effort_style;
   else console.error(`[MODELS] ${m.id}: unknown effort_style "${m.effort_style}" (use ${Object.keys(STYLES).join(', ')}). Ignoring it.`);
@@ -381,7 +435,10 @@ async function fetchOrModels() {
   const r = await fetch(`${CONFIG.orBaseUrl}/models`, { signal: AbortSignal.timeout(20000) });
   if (!r.ok) throw new Error(`OpenRouter answered HTTP ${r.status}`);
   const j = await r.json();
-  return new Set((j.data || []).map((m) => m && m.id).filter(Boolean));
+  const list = (j.data || []).filter((m) => m && m.id);
+  orReasoning = new Map(list.map((m) => [m.id, m.reasoning || (Array.isArray(m.supported_parameters) && !m.supported_parameters.includes('reasoning') ? null : undefined)]));
+  for (const [id, r] of orReasoning) if (r === undefined) orReasoning.delete(id); // nothing known about it
+  return new Set(list.map((m) => m.id));
 }
 
 async function startupCheck() {
@@ -644,6 +701,7 @@ function goodNamesHint() {
 
 let reqCounter = 0;
 const noThinkingFlags = new Set(); // models that rejected our thinking flags (remembered until restart)
+let orTried = false; // OpenRouter's model details were already requested
 const noEffort = new Map(); // "model|key=value" -> 'safe' (use the fallback value) or 'none' (leave it out); remembered until restart
 const warnedNoStyle = new Set();
 
@@ -868,9 +926,13 @@ async function handleChat(req, res) {
 
   async function attemptInner(model, b, lv, so) {
     const flags = !noThinkingFlags.has(model);
+    if (isOR(model) && !orReasoning && !orTried && CONFIG.orKeys.length) {
+      orTried = true;
+      try { await fetchOrModels(); } catch (e) { console.log(`[NOTE ${id}] could not read OpenRouter's model details (${e.message}); using standard levels.`); }
+    }
     const info = infoFor(model, lv);
     if (info && info.note) console.log(`[NOTE ${id}] ${model}: ${info.note}.`);
-    if (info && !STYLE_OF[model] && info.level !== 'off' && !warnedNoStyle.has(model)) {
+    if (info && !info.native && !STYLE_OF[model] && info.level !== 'off' && !warnedNoStyle.has(model)) {
       warnedNoStyle.add(model);
       console.log(`[NOTE ${id}] ${model} has no effort_style in models.json, so "${lv}" only turns thinking on and sets a max_tokens floor.`);
     }
@@ -884,6 +946,17 @@ async function handleChat(req, res) {
     const first = await send(model, payload, so);
     if (first.ok) first.sentSafe = sentSafe;
     if (first.ok || first.status !== 400 || !tweaks.length) return first;
+
+    // If the refusal names the words this model does take, switch to the closest one and remember it.
+    const sentWord = info && info.native && typeof info.native.value === 'string' ? info.native.value : null;
+    const words = sentWord && effort === true ? parseEfforts(first.message, sentWord) : null;
+    if (words) {
+      learnedEfforts.set(model, words);
+      console.log(`[NOTE ${id}] ${model} takes these effort words: ${words.join(', ')}. Using the closest one from now on (until the proxy restarts).`);
+      const again = buildPayload(b, model, { flags, effort: true, bump: flags || isOR(model) }, lv);
+      const retry = await send(model, again.payload, so);
+      if (retry.ok || retry.status !== 400) return retry;
+    }
 
     // A 400 might be the max_tokens bump not fitting, the effort setting, or the thinking flags.
     // Peel the tweaks off one at a time so one odd request can't switch a feature off for good.

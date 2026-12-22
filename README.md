@@ -334,3 +334,14 @@ How thinking is controlled on OpenRouter: it has one unified setting, `reasoning
 **Paid models** have no request cap from OpenRouter itself, so they avoid the queue errors you see with busy free NVIDIA models. The recommended list includes DeepSeek V4.1 Flash, GLM 5.4, Kimi K3.1 Pro and GLM 5.3 Flash (all paid; check the price on openrouter.ai before using them).
 
 Log lines: the startup banner shows whether OpenRouter is on, `[KEY]` lines say which provider's key was switched, and a 402 reads "out of credits". Both providers count in `/v1/models`.
+
+## v1.7: the proxy uses each model's own effort words
+
+Type `:off`, `:low`, `:max` and so on for any model. The proxy sends the closest word that model takes:
+
+- **OpenRouter models:** read from OpenRouter's published model list (including models that can't turn reasoning off, and models that don't reason).
+- **NVIDIA models:** `:off` sends `reasoning_effort: "none"` plus the usual thinking-off flags. If the model refuses and its error names the words it does take, the proxy switches to the closest one and remembers it until restart. If the error names none, the setting is left out.
+- **By hand (optional):** add `"efforts": ["none", "high"]` to a model's entry in `models.json`.
+
+A model that silently ignores a word can't be detected this way.
+
