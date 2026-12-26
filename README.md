@@ -328,7 +328,7 @@ How thinking is controlled on OpenRouter: it has one unified setting, `reasoning
 **Free models on OpenRouter (the `:free` ones, like `or/google/gemma-4-31b-it:free`):**
 - 20 requests a minute, and 50 a day (1,000 a day after buying $10 of credits once). Duo mode uses 2 requests per message.
 - A second key or a second account does **not** raise those limits: OpenRouter counts them globally. Key rotation only helps with paid use.
-- When the daily cap is hit the proxy does not wait or retry; the fallback model answers straight away.
+- When the daily cap is hit the proxy tries each of your keys once, without waiting, then uses the fallback model.
 - A negative credit balance blocks even free models (HTTP 402).
 
 **Paid models** have no request cap from OpenRouter itself, so they avoid the queue errors you see with busy free NVIDIA models. The recommended list includes DeepSeek V4.1 Flash, GLM 5.4, Kimi K3.1 Pro and GLM 5.3 Flash (all paid; check the price on openrouter.ai before using them).
@@ -344,4 +344,10 @@ Type `:off`, `:low`, `:max` and so on for any model. The proxy sends the closest
 - **By hand (optional):** add `"efforts": ["none", "high"]` to a model's entry in `models.json`.
 
 A model that silently ignores a word can't be detected this way.
+
+## v1.7.1: keys with different credit
+
+- A 402 (not enough credits) now moves on to the next OpenRouter key; the fallback answers only after every key was refused.
+- If no key can pay for the full reply and OpenRouter says how many tokens one can afford, the proxy retries once with that length.
+- When your client sends no `max_tokens`, OpenRouter gets 4096 (change with `OPENROUTER_MAX_TOKENS`), so it doesn't reserve credit for the model's largest possible reply.
 

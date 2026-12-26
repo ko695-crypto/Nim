@@ -1,6 +1,6 @@
 {
   "name": "nim-proxy",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "private": true,
   "description": "OpenAI-compatible proxy for NVIDIA NIM and OpenRouter: key rotation, presets, reasoning control, duo (planner + writer) mode. No dependencies.",
   "main": "server.js",

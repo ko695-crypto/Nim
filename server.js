@@ -233,6 +233,7 @@ const CONFIG = {
   baseUrl: (env.NIM_BASE_URL || 'https://integrate.api.nvidia.com/v1').trim().replace(/\/+$/, ''),
   // OpenRouter (optional): models typed as or/<openrouter id>, e.g. or/google/gemma-4-31b-it:free
   orKeys: (env.OPENROUTER_API_KEYS || env.OPENROUTER_API_KEY || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean),
+  orMaxTokens: Number(env.OPENROUTER_MAX_TOKENS) > 0 ? Math.floor(Number(env.OPENROUTER_MAX_TOKENS)) : 4096,
   orBaseUrl: (env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').trim().replace(/\/+$/, ''),
   reasoning: (env.REASONING || 'show').trim().toLowerCase(), // show | hide | passthrough
   thinking: (env.THINKING || 'on').trim().toLowerCase(), // on | off | default
@@ -743,6 +744,11 @@ function buildPayload(body, model, opts, level) {
       tweaks.push(`max_tokens ${Number.isFinite(cur) ? cur : 'unset'}->${floor}`);
     }
   }
+  // Without max_tokens OpenRouter holds credit for the model's largest possible reply, and a small balance gets a 402.
+  if (isOR(model) && !(Number(payload.max_tokens) > 0) && !(Number(payload.max_completion_tokens) > 0)) {
+    payload.max_tokens = CONFIG.orMaxTokens;
+    tweaks.push(`max_tokens unset->${CONFIG.orMaxTokens}`);
+  }
   return { payload, tweaks, eff };
 }
 
@@ -891,19 +897,36 @@ async function handleChat(req, res) {
       const hint = prov === PROVIDERS.or ? 'OPENROUTER_API_KEYS' : 'NIM_API_KEYS';
       return { ok: false, status: 0, message: `no ${prov.name} key is set on the proxy (add ${hint})`, model, retryable: true };
     }
+    const isOrProv = prov === PROVIDERS.or;
     let key = nextKey(prov);
     let switched = 0;
+    let best = null; // the key that can pay for the longest reply, when OpenRouter says how much each can afford
+    let shrunk = false;
     for (let n = 0; ; ) {
       const r = await sendUpstream(model, payload, key, so.timeoutMs);
       if (r.ok || ctx.clientGone) return r;
-      // OpenRouter's daily cap on :free models is global to the account: another key or a wait changes nothing.
-      if (r.status === 429 && prov === PROVIDERS.or && OR_DAILY_RE.test(r.message || '')) return r;
-      if ([401, 403, 429].includes(r.status) && switched < prov.keys.length - 1) {
+      // 402 = this key or its account can't pay for the request. Keys can belong to different balances, so try the others.
+      const noCredit = isOrProv && r.status === 402;
+      if (noCredit) {
+        const m = /can only afford (\d+)/i.exec(r.message || '');
+        if (m && (!best || Number(m[1]) > best.tokens)) best = { key, tokens: Number(m[1]) };
+      }
+      if (([401, 403, 429].includes(r.status) || noCredit) && switched < prov.keys.length - 1) {
         switched++;
         key = nextKey(prov);
         console.error(`[KEY ${id}] ${model} answered ${r.status}; switching to the next ${prov.name} key (${switched}/${prov.keys.length - 1}).`);
         continue;
       }
+      // No key can pay for the full length: ask once more for a reply the best key can afford.
+      if (best && !shrunk && best.tokens >= 256) {
+        shrunk = true;
+        key = best.key;
+        payload = Object.assign({}, payload, { max_tokens: best.tokens });
+        console.error(`[KEY ${id}] No key can pay for the full reply; retrying with max_tokens ${best.tokens}.`);
+        continue;
+      }
+      // OpenRouter's daily :free cap: every key has been tried and waiting a few seconds won't help.
+      if (r.status === 429 && isOrProv && OR_DAILY_RE.test(r.message || '')) return r;
       if (r.status !== 429 || n >= maxRetries) return r;
       const wait = r.retryAfterMs !== null ? r.retryAfterMs : 2000 * (n + 1);
       if (wait > CONFIG.rateLimitMaxWaitMs) return r; // asked to wait too long: fail fast (or let a fallback take over)
